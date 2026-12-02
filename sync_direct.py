@@ -185,22 +185,39 @@ class Api:
         return self._retry(do)
 
     def items(self, cid, limit=1000):
-        """返回原始条目列表（含 cid/s/n），按页取到短页为止"""
+        """返回原始条目列表（含 cid/s/n），按页取到短页为止
+
+        翻页做四重保护，避免 115 偶发忽略 offset 时死循环：
+        空页即停、重复页即停、达到服务端 count 即停、最多 500 页。
+        """
         out = []
         off = 0
+        pages = 0
+        seen = set()
         while True:
+            pages += 1
             q = urllib.parse.urlencode({"aid": 1, "cid": cid, "o": "file_name", "asc": 1,
                                         "offset": off, "show_dir": 1, "limit": limit, "format": "json"})
             d = self._get("/files?" + q)
             if not d.get("state"):
                 raise RuntimeError("列目录失败: %s" % str(d)[:150])
             data = d.get("data") or []
+            if not data:
+                break
+            keys = [str(it.get("fid") or it.get("cid") or it.get("n")) for it in data]
+            if seen and keys[0] in seen:
+                log("列目录翻页未推进（cid=%s 第 %d 页与前面重复），停止翻页" % (cid, pages))
+                break
+            seen.update(keys)
             out.extend(data)
             off += len(data)
             if len(data) < limit:
                 break
             cnt = int(d.get("count") or 0)
             if cnt and off >= cnt:
+                break
+            if pages >= 500:
+                log("列目录超过 500 页（cid=%s），停止翻页以免死循环" % cid)
                 break
         return out
 

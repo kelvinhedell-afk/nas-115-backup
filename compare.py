@@ -39,6 +39,7 @@ class Index:
         self.workers = workers
         self.cache = {}
         self.lock = {}
+        self.fetched = 0
 
     def get(self, cid):
         if cid in self.cache:
@@ -50,6 +51,11 @@ class Index:
             size = -1 if it.get("s") is None else int(it.get("s") or 0)
             m[it["n"]] = (child, size)
         self.cache[cid] = m
+        self.fetched += 1
+        # 每列 100 个目录打一行，慢的时候（115 限速 0.35s/次）也能在日志里看到在动
+        if self.fetched % 100 == 0:
+            print("[%s] 已列 115 目录 %d 个（接口间隔 %.2fs）" % (
+                time.strftime("%H:%M:%S"), self.fetched, self.api.gap), flush=True)
         return m
 
     def prefetch(self, cids):

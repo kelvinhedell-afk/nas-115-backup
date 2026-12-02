@@ -5,7 +5,7 @@
 
 ## 方式 A：装飞牛安装包（不用命令行）
 
-1. 下载：<https://github.com/kelvinhedell-afk/nas-115-backup/releases> → `nas2-115-1.2.0.fpk`
+1. 下载：<https://github.com/kelvinhedell-afk/nas-115-backup/releases> → `nas2-115-1.2.1.fpk`
 2. 飞牛桌面 → 应用中心 → 右上角「手动安装」→ 选这个 .fpk → 安装（约 1 分钟解包 177MB）
 3. 桌面出现「115 自动备份」→ 点开 → 账号 `admin`
 4. 初始密码：
