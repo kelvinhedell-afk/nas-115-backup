@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""上传节流器：时间窗 + 限速 + 占空比 + 每日配额，避免长期占用上行被误判 PCDN。
+
+配置（config.env）：
+  UPLOAD_WINDOW="01:00-06:00"   允许上传的时间窗，空串=全天
+  UPLOAD_RATE="3M"              平均速率上限（支持 K/M/G）
+  DUTY_ON=45 / DUTY_OFF=15      窗口内「传 45 分钟、歇 15 分钟」
+  DAILY_MAX_GB=40               每日字节上限
+"""
+import json, os, time, datetime
+
+
+def _size(s):
+    s = str(s or "").strip().upper()
+    if not s:
+        return 0
+    mult = {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3}
+    if s[-1] in mult:
+        return int(float(s[:-1]) * mult[s[-1]])
+    return int(float(s))
+
+
+class Governor:
+    def __init__(self, cfg, state_path):
+        self.window = (cfg.get("UPLOAD_WINDOW") or "").strip()
+        self.reboot = (cfg.get("REBOOT_WINDOW") or "").strip()
+        self.rate = _size(cfg.get("UPLOAD_RATE"))
+        self.on = int(cfg.get("DUTY_ON") or 0) * 60
+        self.off = int(cfg.get("DUTY_OFF") or 0) * 60
+        self.daily = int(float(cfg.get("DAILY_MAX_GB") or 0) * 1024 ** 3)
+        self.path = state_path
+        self.st = self._load()
+        self.last_reason = ""
+
+    # ---------- 持久状态 ----------
+    def _load(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                st = json.load(f)
+        except Exception:
+            st = {}
+        today = datetime.date.today().isoformat()
+        if st.get("day") != today:
+            st = {"day": today, "bytes": 0, "phase_start": 0.0, "on": True}
+        return st
+
+    def save(self):
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.st, f)
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+    # ---------- 判定 ----------
+    def in_window(self, ts=None):
+        if not self.window or "-" not in self.window:
+            return True
+        ts = ts or time.time()
+        a, b = self.window.split("-", 1)
+        now = datetime.datetime.fromtimestamp(ts).time()
+        h1, m1 = [int(x) for x in a.split(":")]
+        h2, m2 = [int(x) for x in b.split(":")]
+        t1 = datetime.time(h1, m1)
+        t2 = datetime.time(h2, m2)
+        return (t1 <= now < t2) if t1 <= t2 else (now >= t1 or now < t2)
+
+    def in_reboot(self, ts=None):
+        """路由器每日重启时段：期间主动停手，避免把断网误判成 115 故障"""
+        if not self.reboot or "-" not in self.reboot:
+            return False
+        ts = ts or time.time()
+        a, b = self.reboot.split("-", 1)
+        now = datetime.datetime.fromtimestamp(ts).time()
+        h1, m1 = [int(x) for x in a.split(":")]
+        h2, m2 = [int(x) for x in b.split(":")]
+        t1, t2 = datetime.time(h1, m1), datetime.time(h2, m2)
+        return (t1 <= now < t2) if t1 <= t2 else (now >= t1 or now < t2)
+
+    def reboot_end(self):
+        if not self.reboot or "-" not in self.reboot:
+            return None
+        h, m = [int(x) for x in self.reboot.split("-", 1)[1].split(":")]
+        return datetime.datetime.combine(datetime.date.today(), datetime.time(h, m)).timestamp()
+
+    def online(self, host="webapi.115.com", port=443, timeout=6):
+        import socket
+        try:
+            socket.create_connection((host, port), timeout=timeout).close()
+            return True
+        except Exception:
+            return False
+
+    def wait_online(self, max_wait=900, log=print):
+        if self.online():
+            return True
+        log("网络不通（可能在重启路由器/断网），等待恢复，最多 %d 分钟…" % (max_wait // 60))
+        t0 = time.time()
+        while time.time() - t0 < max_wait:
+            time.sleep(10)
+            if self.online():
+                log("网络已恢复（等待 %d 秒）" % (time.time() - t0))
+                return True
+        log("等待超时，本轮停止")
+        return False
+
+    def window_end(self):
+        if not self.window or "-" not in self.window:
+            return None
+        b = self.window.split("-", 1)[1]
+        h, m = [int(x) for x in b.split(":")]
+        d = datetime.date.today()
+        return datetime.datetime.combine(d, datetime.time(h, m)).timestamp()
+
+    def budget_left(self):
+        return max(0, self.daily - self.st.get("bytes", 0)) if self.daily else 1 << 62
+
+    def status(self):
+        return {"window": self.window, "rate": self.rate, "bytes_today": self.st.get("bytes", 0),
+                "daily_max": self.daily, "in_window": self.in_window(),
+                "on_phase": bool(self.st.get("on", True))}
+
+    # ---------- 闸门 ----------
+    def wait_or_stop(self, log=print):
+        """True=可以继续上传；False=本轮应停止（窗口结束 / 配额用尽）"""
+        if self.in_reboot():
+            end = self.reboot_end() or (time.time() + 300)
+            wait = max(0, end - time.time()) + 30
+            log("路由器重启时段（%s），暂停上传 %d 秒" % (self.reboot, int(wait)))
+            time.sleep(min(wait, 1800))
+            self.wait_online(900, log)
+        if not self.in_window():
+            self.last_reason = "window"
+            log("不在上传时间窗（%s）内，本轮停止，等下一个窗口" % (self.window or "全天"))
+            return False
+        if self.budget_left() <= 0:
+            self.last_reason = "quota"
+            log("已达每日上传配额 %.0f GB，本轮停止" % (self.daily / 1024 ** 3))
+            return False
+        if self.on and self.off:
+            now = time.time()
+            ps = self.st.get("phase_start") or now
+            if not self.st.get("phase_start"):
+                self.st["phase_start"] = now
+                self.st["on"] = True
+                self.save()
+            elapsed = now - ps
+            if self.st.get("on") and elapsed >= self.on:
+                self.st.update({"on": False, "phase_start": now})
+                self.save()
+                log("占空比：上传 %d 分钟后休息 %d 分钟" % (self.on // 60, self.off // 60))
+            elif not self.st.get("on") and elapsed >= self.off:
+                self.st.update({"on": True, "phase_start": now})
+                self.save()
+                log("占空比：休息结束，继续上传")
+            if not self.st.get("on"):
+                left = self.off - (time.time() - self.st.get("phase_start", now))
+                we = self.window_end()
+                if we and time.time() + left > we:
+                    log("休息会超出时间窗，本轮提前停止")
+                    return False
+                if left > 0:
+                    time.sleep(min(left, 3600))
+                return self.wait_or_stop(log)
+        return True
+
+    # ---------- 限速 ----------
+    def pace(self, nbytes, elapsed):
+        if not self.rate:
+            return
+        allowed = nbytes / float(self.rate)
+        if allowed > elapsed:
+            time.sleep(min(allowed - elapsed, 300))
+
+    def add(self, nbytes):
+        self.st["bytes"] = self.st.get("bytes", 0) + int(nbytes)
+        self.save()

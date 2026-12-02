@@ -1,0 +1,29 @@
+name: Bug 报告
+description: 程序报错、行为不符合预期、备份没跑起来
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请尽量附上日志片段（**删掉 Cookie、账号、文件名里的隐私信息**）。
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 期望的结果 vs 实际的结果
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志（脱敏后）
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: 环境
+      placeholder: 飞牛 fnOS 1.x / Debian 12, x86_64, Python 3.12.4
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / commit

@@ -1,0 +1,16 @@
+{
+  ".url": {
+    "nas2-115.Application": {
+      "title": "115 自动备份",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "http",
+      "gatewaySocket": "nas2-115.sock",
+      "gatewayPrefix": "/app/nas2-115",
+      "url": "/app/nas2-115",
+      "width": 1280,
+      "height": 820,
+      "allUsers": true
+    }
+  }
+}

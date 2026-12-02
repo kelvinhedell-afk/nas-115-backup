@@ -1,0 +1,4 @@
+# Python >= 3.12
+p115client>=0.0.9
+Pillow>=10.0
+qrcode>=7.4

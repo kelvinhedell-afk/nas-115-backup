@@ -1,0 +1,7 @@
+#!/bin/bash
+# 安装后：停掉旧的 systemd 版本，避免端口冲突
+if systemctl list-unit-files 2>/dev/null | grep -q '^nas2-115-web.service'; then
+  systemctl disable --now nas2-115-web >/dev/null 2>&1 || true
+  echo "已停用旧的 systemd 服务 nas2-115-web（改由应用中心管理）" >> "$TRIM_PKGVAR/info.log" 2>/dev/null
+fi
+exit 0

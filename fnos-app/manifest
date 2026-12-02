@@ -1,0 +1,15 @@
+appname = nas2-115
+version = 1.1.0
+display_name = 115 自动备份
+desc = 把 NAS 指定目录定时增量备份到 115 网盘（115 官方接口直传），带 WebUI 控制台、实时进度、文件核对与扫码登录。
+platform = all
+source = thirdparty
+maintainer = kelvinhe
+maintainer_url = https://nas.kelvinhehui.dpdns.org:5667
+distributor = kelvinhe
+os_min_version = 1.1.0
+desktop_uidir = ui
+desktop_applaunchname = nas2-115.Application
+service_port = 8899
+checkport = true
+ctl_stop = true

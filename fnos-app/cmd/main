@@ -1,0 +1,66 @@
+#!/bin/bash
+# 115 自动备份 - 启停脚本
+PROJECT="$(cat "$TRIM_APPDEST/project.path" 2>/dev/null)"
+if [ -z "$PROJECT" ]; then
+  PROJECT="/vol1/@appshare/fn-deepseek-harness/自动备份网盘"
+fi
+PY="$PROJECT/.venv/bin/python"
+APP="$PROJECT/app.py"
+PORT="${TRIM_SERVICE_PORT:-8899}"
+LOG_FILE="$TRIM_PKGVAR/info.log"
+PID_FILE="$TRIM_PKGVAR/app.pid"
+SOCKET="$TRIM_APPDEST/nas2-115.sock"   # fnOS 统一网关反代用
+mkdir -p "$TRIM_PKGVAR"
+
+log_msg() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"; }
+check_process() { local pid="$1"; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }
+port_busy() { ss -ltn 2>/dev/null | grep -q ":$PORT "; }
+
+status() {
+  local pid=""
+  [ -r "$PID_FILE" ] && pid=$(head -n 1 "$PID_FILE" | tr -d '[:space:]')
+  if check_process "$pid"; then return 0; fi
+  if port_busy; then return 0; fi
+  return 3
+}
+
+start_process() {
+  if status; then return 0; fi
+  if [ ! -x "$PY" ]; then
+    echo "找不到 Python 运行环境：$PY" > "$TRIM_TEMP_LOGFILE" 2>/dev/null
+    log_msg "missing venv: $PY"
+    return 1
+  fi
+  log_msg "Starting $APP ..."
+  cd "$PROJECT" || return 1
+  NAS2115_SOCKET="$SOCKET" setsid "$PY" "$APP" >> "$LOG_FILE" 2>&1 &
+  printf "%s" "$!" > "$PID_FILE"
+  sleep 2
+  if status; then log_msg "started pid=$(cat "$PID_FILE")"; return 0; fi
+  log_msg "start failed"
+  return 1
+}
+
+stop_process() {
+  log_msg "Stopping ..."
+  local pid=""
+  [ -r "$PID_FILE" ] && pid=$(head -n 1 "$PID_FILE" | tr -d '[:space:]')
+  if check_process "$pid"; then
+    kill -TERM "$pid" 2>/dev/null
+    local i=0
+    while check_process "$pid" && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done
+    check_process "$pid" && kill -9 "$pid" 2>/dev/null
+  else
+    pkill -f "$PROJECT/app.py" 2>/dev/null
+  fi
+  rm -f "$PID_FILE"
+  rm -f "$SOCKET" 2>/dev/null
+  return 0
+}
+
+case "$1" in
+  start)   start_process; exit $? ;;
+  stop)    stop_process; exit $? ;;
+  status)  if status; then exit 0; else exit 3; fi ;;
+  *)       exit 1 ;;
+esac

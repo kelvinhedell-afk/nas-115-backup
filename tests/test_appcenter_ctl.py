@@ -1,0 +1,167 @@
+# -*- coding: utf-8 -*-
+"""应用中心启停脚本（fnos-app/cmd/main）的行为测试。
+
+在临时目录里用假的 Python 环境 + 假 app.py 跑真实的 cmd/main，
+验证 start / stop / status 的语义，以及"端口被别的进程占着"时的表现。
+全程用随机端口，不碰真实的 8899。
+
+运行：./.venv/bin/python -m unittest tests.test_appcenter_ctl -v
+"""
+import os
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROJECT = os.path.dirname(HERE)
+CTL_SRC = os.path.join(PROJECT, "fnos-app", "cmd", "main")
+
+MINI_APP = '''import os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *a):
+        pass
+HTTPServer(("127.0.0.1", int(os.environ.get("TRIM_SERVICE_PORT", "8899"))), H).serve_forever()
+'''
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def port_open(port, timeout=6.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.3).close()
+            return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
+def port_closed(port, timeout=8.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.3).close()
+            time.sleep(0.1)
+        except OSError:
+            return True
+    return False
+
+
+class CtlCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nas2115-ctl-")
+        self.pkg = os.path.join(self.tmp, "pkg")
+        self.var = os.path.join(self.tmp, "var")
+        self.proj = os.path.join(self.tmp, "proj")
+        os.makedirs(self.pkg)
+        os.makedirs(self.var)
+        os.makedirs(os.path.join(self.proj, ".venv", "bin"))
+        self.ctl = os.path.join(self.pkg, "main")
+        shutil.copy(CTL_SRC, self.ctl)
+        os.chmod(self.ctl, 0o755)
+        with open(os.path.join(self.pkg, "project.path"), "w", encoding="utf-8") as f:
+            f.write(self.proj)
+        os.symlink(sys.executable, os.path.join(self.proj, ".venv", "bin", "python"))
+        with open(os.path.join(self.proj, "app.py"), "w", encoding="utf-8") as f:
+            f.write(MINI_APP)
+        self.port = free_port()
+        self.squatter = None
+
+    def tearDown(self):
+        self.ctl_run("stop")
+        if self.squatter:
+            try:
+                self.squatter.close()
+            except Exception:
+                pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def ctl_run(self, action, timeout=25):
+        env = dict(os.environ,
+                   TRIM_APPDEST=self.pkg,
+                   TRIM_PKGVAR=self.var,
+                   TRIM_SERVICE_PORT=str(self.port),
+                   TRIM_TEMP_LOGFILE=os.path.join(self.tmp, "temp.log"),
+                   TRIM_APPNAME="nas2-115")
+        return subprocess.run(["/bin/bash", self.ctl, action], env=env,
+                             capture_output=True, text=True, timeout=timeout)
+
+    # ---------- 启停 ----------
+    def test_start_opens_port_and_writes_pid(self):
+        r = self.ctl_run("start")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(port_open(self.port), "start 报成功但端口没起来")
+        pid_file = os.path.join(self.var, "app.pid")
+        self.assertTrue(os.path.exists(pid_file))
+        self.assertEqual(self.ctl_run("status").returncode, 0)
+
+    def test_start_is_idempotent(self):
+        self.ctl_run("start")
+        pid1 = open(os.path.join(self.var, "app.pid")).read().strip()
+        r = self.ctl_run("start")
+        self.assertEqual(r.returncode, 0)
+        pid2 = open(os.path.join(self.var, "app.pid")).read().strip()
+        self.assertEqual(pid1, pid2, "重复 start 不应再起一个实例")
+
+    def test_stop_closes_port_and_removes_pid(self):
+        self.ctl_run("start")
+        r = self.ctl_run("stop")
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(port_closed(self.port), "stop 之后端口还在监听")
+        self.assertFalse(os.path.exists(os.path.join(self.var, "app.pid")))
+        self.assertNotEqual(self.ctl_run("status").returncode, 0)
+
+    def test_start_reports_success_when_port_taken_by_foreign_process(self):
+        """KNOWN DEFECT：status() 用"端口有没有人监听"判断自己是否在跑。
+        端口被别的进程占着时，start 直接返回 0（假成功），实际什么都没起。"""
+        self.squatter = socket.socket()
+        self.squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.squatter.bind(("127.0.0.1", self.port))
+        self.squatter.listen(1)
+        r = self.ctl_run("start")
+        self.assertEqual(r.returncode, 0, "当前实现会报成功")
+        self.assertFalse(os.path.exists(os.path.join(self.var, "app.pid")),
+                         "连 pid 文件都没写 —— 启停脚本却认为已启动")
+        info = os.path.join(self.var, "info.log")
+        text = open(info, encoding="utf-8").read() if os.path.exists(info) else ""
+        self.assertNotIn("started pid=", text, "连日志都没写，应用中心只会显示启动成功")
+
+    # ---------- 打包/卸载契约 ----------
+    def test_uninstall_does_not_touch_cron_or_sync(self):
+        """KNOWN DEFECT：卸载只删应用，cron 里的同步仍按 root 继续跑，
+        而 WebUI 没了 —— 用户以为卸载干净了。"""
+        for name in ("uninstall_init", "uninstall_callback"):
+            with open(os.path.join(PROJECT, "fnos-app", "cmd", name), encoding="utf-8") as f:
+                body = f.read()
+            self.assertNotIn("cron", body)
+
+    def test_upgrade_callback_does_not_restart_service(self):
+        with open(os.path.join(PROJECT, "fnos-app", "cmd", "upgrade_callback"), encoding="utf-8") as f:
+            body = f.read()
+        self.assertNotIn("main", body.replace("#!/bin/bash", ""))
+
+    def test_install_callback_disables_legacy_systemd(self):
+        with open(os.path.join(PROJECT, "fnos-app", "cmd", "install_callback"), encoding="utf-8") as f:
+            self.assertIn("nas2-115-web", f.read())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,37 @@
+# 运行时状态与日志（含隐私数据，绝不提交）
+state/
+logs/
+logs-*/
+*.log
+
+# 本地配置与凭据
+config.env
+web.conf
+rclone.conf
+*.pass
+state/115_cookies.json
+
+# 恢复暂存目录 / 测试产物
+恢复包/
+@restore-*/
+_sysbackup/
+*.tar.zst
+*.manifest.jsonl.zst
+*.delta.json.zst
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# 打包产物
+*.fpk
+build/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+*~

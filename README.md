@@ -1,0 +1,174 @@
+# NAS → 115 网盘 定时自动备份
+
+> 把 NAS 上指定的目录，按天增量备份到 115 网盘；带 WebUI、自动核对、自动自检修复、一键恢复。全流程不需要命令行。
+
+[![tests](https://github.com/kelvinhedell-afk/nas-115-backup/actions/workflows/tests.yml/badge.svg)](https://github.com/kelvinhedell-afk/nas-115-backup/actions/workflows/tests.yml)
+[![license: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
+
+**English**: An automated NAS → 115 cloud drive backup system with a web console: incremental upload via the official 115 API, scheduled snapshots with incremental chains, self-check & self-heal, cloud read-back verification, and one-click guided restore.
+
+---
+
+## 为什么不用 CloudDrive2 / rclone
+
+| 方案 | 问题 |
+| --- | --- |
+| CloudDrive2 WebDAV 写入 | 返回成功，但文件只进 CD2 自己的缓存，115 侧永远查不到（实测反复确认） |
+| rclone + 115 驱动 | 依赖 115 开放平台，需要开发者资质、ClientID 审核，个人用户拿不到 |
+| **本项目** | 走 115 **网页版** Cookie + [p115client](https://github.com/ChenyangGao/web-mount-p115)，直传官方接口，个人账号即可用 |
+
+## 功能
+
+- **增量同步**：按「大小 + 秒传」判断，已存在的文件直接跳过，每天只传变化量
+- **WebUI 全操作**：源目录、115 目标目录、账号密码、定时、登录 115（支持扫码）、日志，全部网页里点
+- **上传闸门（防运营商误判 PCDN）**：只在上传窗口内传、限速、占空比（传 45 秒停 15 秒）、每日上限、断网等待
+- **定时快照镜像**：把系统/数据卷打成 tar.zst（可增量链）备份到 115，支持按时间点回滚
+- **自动核对**：同步后比对本地与云端，列出待传/不一致/失败明细
+- **一键重传**：把云端不一致的文件删掉重传（同名不覆盖的问题已在内部处理）
+- **自检自愈（每 15 分钟）**：18 项检查——进程、端口、定时任务、Cookie、风控冷却、备份新鲜度、磁盘余量、残留锁……能自动修的自动修
+- **活动流**：界面上实时看到「现在在做什么」，不需要去看日志文件
+- **云端回读校验**：定期读回云端归档的头尾各 1MB 做 sha256 比对，确认文件没坏（不下载整包）
+- **一键恢复**：从 115 自动下载最新归档 → 解包 → 校正权限/归属 → 全量比对，可选链式还原（基线 + 增量 + 删除清单）
+
+## 架构
+
+```
+cron 01:10  sync_direct.py ──► 115 /备份/<目录>      （增量上传）
+                          ├─► compare.py            （核对，产出差异清单）
+                          └─► backup_system.py      （系统配置归档；周日再跑云端回读）
+
+cron 03:30  snapshot_image.py --incremental
+            └─► 清单比对 → 只打变化 → tar.zst → 上传 → 登记增量链
+
+cron */15   selfcheck.py    ──► 18 项自检 + 自愈 + 写活动流
+
+浏览器 ──► app.py (8899) ──► 读 state/*.json / 起子进程 / 实时进度
+```
+
+## 环境要求
+
+- **Linux**（在飞牛 fnOS / Debian 12 上验证；其它发行版一般可用）
+- **root 运行**：普通用户读不了飞牛的 `/vol1/<uid>` 数据卷（挂载带 `trimacl`）
+- **Python ≥ 3.12**（p115client 的要求）
+- 一个 115 账号（网页版即可，不需要开放平台资质）
+
+## 快速开始
+
+```bash
+git clone https://github.com/<you>/<repo>.git
+cd <repo>
+
+python3.12 -m venv .venv
+./.venv/bin/pip install -r requirements.txt
+
+cp config.example.env config.env
+$EDITOR config.env          # 至少改 SOURCE_DIRS
+
+sudo bash install-web.sh    # 建 systemd 服务，启动后打印随机密码
+```
+
+浏览器打开 `http://<NAS-IP>:8899`，用 `admin` + 打印出来的密码登录，然后：
+
+1. 「备份」页 → 「115 登录」→ 扫码登录（或粘贴 Cookie）
+2. 选备份源目录、填 115 目标目录
+3. 「运行中心」→ 点「立即同步」跑一次，看进度
+4. 「设置」页确认定时（默认每天 01:10）与上传窗口
+
+更细的步骤见 [docs/INSTALL.md](docs/INSTALL.md)。
+
+## 配置说明（config.env）
+
+| 键 | 说明 | 示例 |
+| --- | --- | --- |
+| `SOURCE_DIRS` | 要备份的本地目录，每行一个 | `/mnt/nas/Photos` |
+| `EXCLUDES` | 排除的目录名/文件名模式，空格分隔 | `@eaDir .thumbnails` |
+| `DELETE_EXTRA` | 云端多余文件是否删除（1=镜像删除） | `0` |
+| `UPLOAD_WINDOW` | 允许上传的时间窗，空=全天 | `01:00-06:00` |
+| `UPLOAD_RATE` | 限速（rclone 风格写法） | `10M` |
+| `DUTY_ON` / `DUTY_OFF` | 占空比：传 N 秒 / 停 M 秒（0 关闭） | `45` / `15` |
+| `DAILY_MAX_GB` | 每日上传上限（GB，0=不限） | `400` |
+| `UPLINK_MBPS` | 家宽上行带宽，仅用于页面显示占用率 | `150` |
+| `REBOOT_WINDOW` | 路由器每日重启时段，期间暂停上传 | `03:30-03:35` |
+| `COMPARE_AFTER` | 同步后自动核对（1=开） | `1` |
+
+115 的 Cookie 保存在 `state/115_cookies.json`（权限 600），不写进配置。
+
+## 目录结构
+
+```
+app.py               WebUI 后端（标准库 http.server）
+ui.html              单页前端（无框架，无构建步骤）
+sync_direct.py       主同步：直连 115 官方接口上传
+compare.py           本地 ↔ 云端核对
+repair.py            一键重传不一致文件
+snapshot_image.py    快照镜像打包上传（--incremental 走增量链）
+snapshot_incr.py     增量引擎（清单比对 / 差异打包 / 删除清单）
+restore.py           恢复（从 115 下载 / 链式还原 / 权限校正 / 全量比对）
+backup_system.py     系统配置归档 + 周日云端回读
+verify_image.py      云端头尾回读校验
+selfcheck.py         18 项自检 + 自愈
+activity.py          统一活动流
+governor.py          上传闸门（窗口/限速/占空/日上限）
+doh.py               DoH 解析补丁（应对 DNS 劫持）
+fnos-app/            飞牛应用打包源（fnpack）
+tests/               离线测试（含 115 接口假服务器）
+state/               运行时状态（不进版本库）
+logs/                运行日志（不进版本库）
+```
+
+## 已知限制
+
+1. **115 有 IP 级风控**：偶发 `HTTP 405`。已内置 0.35 秒请求间隔与 2 小时冷却，但触发后当天基本别想再传。
+2. **增量对「≥4MB 且大小不变」的文件不敏感**（只看大小省时间），原地改且大小不变的大文件可能漏，靠每周全量兜底。
+3. **首次基线很慢**：几 TB 数据在限速 + 时间窗下需要好几个晚上，目前版本不支持跨夜断点续传（重启会重新扫描）。
+4. **只在飞牛 fnOS 上完整验证过**：其它系统能用，但快照镜像部分依赖 fnOS 的 `/vol1/@snapshot` 与 `@appconf`，非飞牛环境会跳过。
+5. **没有 Docker 镜像**（要 root + 直接读宿主卷，容器化意义不大）；欢迎 PR。
+
+## 安全提示
+
+- WebUI 默认 **HTTP + Basic 认证**，请**只在内网使用**；要外网访问请套反代加 HTTPS/TLS。
+- `state/115_cookies.json` 等价于 115 账号的登录态，泄露即等于账号被登录；不要提交、不要分享。
+- 备份归档里有你的私有数据，**115 分享链接请谨慎**。
+- 发现安全问题请按 [SECURITY.md](SECURITY.md) 私下告知，不要开公开 issue。
+
+## 参与贡献
+
+欢迎 issue / PR。先读 [CONTRIBUTING.md](CONTRIBUTING.md)（含离线测试怎么跑，不需要真 115 账号）。
+
+## 真实部署
+
+本项目不是玩具，是作者自己每天在跑的：
+
+| 项 | 实际情况 |
+| --- | --- |
+| 系统 | 飞牛 fnOS（Debian 12），root 运行，WebUI 走飞牛网关 + 内网访问 |
+| 备份源 | 5 个目录（Photos / 手机备份 / 电脑备份 / 微信备份 等），约 8.7 万个文件 |
+| 主同步 | 每天 01:10，通常 2 分钟内跑完（绝大多数文件跳过） |
+| 上传策略 | 窗口 01:00–06:00，限速 10 MB/s，占空比 45/15 秒，日上限 400 GB，家宽上行 150 Mbps |
+| 快照镜像 | 系统卷基线 69.5 GB + 每天增量约 400 MB（只传变化，约为全量的 0.6%） |
+| 核对 | 每天同步后自动比对，最近一次 5/5 目录完全一致、失败 0 |
+| 自检 | 每 15 分钟 18 项，常态全绿，能自己修定时任务漂移、残留锁、进程假死 |
+| 恢复演练 | 实测 1,705,968 个文件 / 101 GB，解包 + 权限校正（986 处修正、0 处不一致）+ 全量比对 0 差异 |
+
+> 为什么限速：家宽长时间满速上行容易被运营商误判成 PCDN 而限速/封端口，这是踩过坑之后加的闸门。
+
+## 截图
+
+（运行中心 / 备份 / 系统备份 / 恢复 四屏）
+
+| 运行中心 | 备份 |
+| --- | --- |
+| ![运行中心](docs/screenshots/01-dashboard.png) | ![备份](docs/screenshots/02-backup.png) |
+| **系统备份** | **恢复** |
+| ![系统备份](docs/screenshots/03-system.png) | ![恢复](docs/screenshots/04-restore.png) |
+
+## 许可
+
+[GPL-3.0](LICENSE)
+
+选 GPL-3.0 的原因：这个项目会接触到你的账号凭据和全部私人文件，作者希望**任何人对它的修改也必须开源回馈**，而不是被包一层闭源壳子拿去卖。
+
+## 致谢
+
+- [p115client](https://github.com/ChenyangGao/web-mount-p115)（MIT）——115 接口封装，本项目的基础
+- [fnpack](https://www.fnnas.com/)——飞牛应用打包工具

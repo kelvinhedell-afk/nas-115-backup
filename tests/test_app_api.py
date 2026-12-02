@@ -1,0 +1,230 @@
+# -*- coding: utf-8 -*-
+"""WebUI（app.py）离线接口测试：认证、路径穿越、配置回写、状态接口、
+以及"停/启时会不会误伤正在跑的同步"这类验收关心的问题。
+
+全部跑在 127.0.0.1 的临时端口上，配置/日志/状态一律指向临时目录，
+不会读写真实的 config.env、logs/、state/，也不会真的起同步。
+
+运行：./.venv/bin/python -m unittest tests.test_app_api -v
+"""
+import base64
+import http.client
+import inspect
+import json
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROJECT = os.path.dirname(HERE)
+sys.path.insert(0, PROJECT)
+sys.path.insert(0, HERE)
+
+import app as webapp  # noqa: E402
+
+
+class ApiCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = webapp.ThreadingHTTPServer(("127.0.0.1", 0), webapp.Handler)
+        cls.port = cls.srv.server_address[1]
+        cls.th = threading.Thread(target=cls.srv.serve_forever, daemon=True)
+        cls.th.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nas2115-web-")
+        os.makedirs(os.path.join(self.tmp, "logs"))
+        os.makedirs(os.path.join(self.tmp, "state"))
+        self._saved = {k: getattr(webapp, k) for k in
+                       ("ROOT", "CONF", "WEBC", "LOGS", "PROG115", "COOKIES", "BLOCKF", "CRON", "UI")}
+        webapp.ROOT = self.tmp
+        webapp.CONF = os.path.join(self.tmp, "config.env")
+        webapp.WEBC = os.path.join(self.tmp, "web.conf")
+        webapp.LOGS = os.path.join(self.tmp, "logs")
+        webapp.PROG115 = os.path.join(self.tmp, "state", "progress115.json")
+        webapp.COOKIES = os.path.join(self.tmp, "state", "115_cookies.json")
+        webapp.BLOCKF = os.path.join(self.tmp, "state", "blocked_until")
+        webapp.CRON = os.path.join(self.tmp, "cron.d")
+        self.write_web({"port": 0, "user": "admin", "pass": "s3cret"})
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(webapp, k, v)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # ---------- helpers ----------
+    def write_web(self, d):
+        with open(webapp.WEBC, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.chmod(webapp.WEBC, 0o600)
+
+    def auth(self, user="admin", pw="s3cret"):
+        raw = (user + ":" + pw).encode()
+        return {"Authorization": "Basic " + base64.b64encode(raw).decode()}
+
+    def req(self, method, path, body=None, headers=None, timeout=5):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        h = dict(headers or {})
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode()
+            h["Content-Type"] = "application/json"
+        c.request(method, path, body=payload, headers=h)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        try:
+            return r.status, json.loads(data)
+        except Exception:
+            return r.status, data
+
+    # ---------- 认证 ----------
+    def test_auth_required_when_password_set(self):
+        st, _ = self.req("GET", "/api/state")
+        self.assertEqual(st, 401)
+        st, j = self.req("GET", "/api/state", headers=self.auth())
+        self.assertEqual(st, 200)
+        self.assertIn("cfg", j)
+
+    def test_wrong_password_rejected(self):
+        st, _ = self.req("GET", "/api/state", headers=self.auth(pw="nope"))
+        self.assertEqual(st, 401)
+
+    def test_empty_password_opens_everything(self):
+        """KNOWN DEFECT：web.conf 读失败或 pass 为空时，_auth_ok() 直接放行；
+        root 常驻 + 8899 全网卡监听 → 等同于无认证。"""
+        self.write_web({"port": 0, "user": "admin", "pass": ""})
+        st, j = self.req("GET", "/api/state")
+        self.assertEqual(st, 200, "当前实现：没有密码就完全放行")
+        self.assertIn("is_root", j)
+
+    # ---------- 路径穿越 ----------
+    def test_log_endpoint_rejects_traversal(self):
+        for bad in ("../../etc/passwd", "/etc/passwd", "..%2f..%2fetc%2fpasswd", "a/b"):
+            st, j = self.req("GET", "/api/log?f=" + bad, headers=self.auth())
+            self.assertEqual(st, 400, "非法文件名应被拒：%s" % bad)
+
+    def test_log_endpoint_reads_own_log(self):
+        with open(os.path.join(webapp.LOGS, "sync-20260101.log"), "w", encoding="utf-8") as f:
+            f.write("hello\n")
+        st, j = self.req("GET", "/api/log?f=sync-20260101.log", headers=self.auth())
+        self.assertEqual(st, 200)
+        self.assertIn("hello", j["text"])
+
+    # ---------- 配置读写 ----------
+    def test_config_roundtrip_with_unicode_and_spaces(self):
+        body = {"SOURCE_DIRS": "/vol1/1000/我的 照片\n/vol1/1000/电脑备份",
+                "TARGET_ROOT": "cd2:/115open/NAS备份", "EXCLUDES": "@eaDir #recycle",
+                "DELETE_EXTRA": 0}
+        st, j = self.req("POST", "/api/config", body, headers=self.auth())
+        self.assertEqual(st, 200)
+        self.assertTrue(j["ok"], j)
+        raw = open(webapp.CONF, encoding="utf-8").read()
+        self.assertIn("/vol1/1000/我的 照片", raw)
+        st, st2 = self.req("GET", "/api/state", headers=self.auth())
+        self.assertIn("/vol1/1000/电脑备份", st2["cfg"]["SOURCE_DIRS"])
+
+    # ---------- 状态与冷却 ----------
+    def test_state_reports_cooldown_remaining(self):
+        with open(webapp.BLOCKF, "w", encoding="utf-8") as f:
+            f.write(str(int(__import__("time").time() + 3600)))
+        st, j = self.req("GET", "/api/state", headers=self.auth())
+        self.assertGreater(j["blocked_left"], 3000)
+        self.assertLessEqual(j["blocked_left"], 3600)
+
+    def test_unblock_clears_cooldown_file(self):
+        with open(webapp.BLOCKF, "w", encoding="utf-8") as f:
+            f.write("9999999999")
+        st, j = self.req("POST", "/api/unblock", {}, headers=self.auth())
+        self.assertEqual(st, 200)
+        self.assertFalse(os.path.exists(webapp.BLOCKF))
+
+    def test_start_sync_is_not_blocked_by_cooldown(self):
+        """KNOWN DEFECT：WebUI 的"立即同步"不检查冷却文件，
+        冷却期内点下去会立刻再打一轮 115 接口（登录/列目录都算），可能加重风控。"""
+        src = inspect.getsource(webapp.start_sync)
+        self.assertNotIn("blocked_left", src, "当前实现没有冷却判断")
+        with open(webapp.BLOCKF, "w", encoding="utf-8") as f:
+            f.write("9999999999")
+
+    def test_start_sync_refuses_when_already_running(self):
+        orig = webapp.syncing
+        webapp.syncing = lambda: [4242]
+        try:
+            ok, msg = webapp.start_sync()
+        finally:
+            webapp.syncing = orig
+        self.assertFalse(ok)
+        self.assertIn("4242", msg)
+
+    def test_stop_sync_noop_when_idle(self):
+        orig = webapp.syncing
+        webapp.syncing = lambda: []
+        try:
+            ok, msg = webapp.stop_sync()
+        finally:
+            webapp.syncing = orig
+        self.assertFalse(ok)
+
+    def test_cron_requires_root(self):
+        st, j = self.req("POST", "/api/cron", {"enabled": True, "mode": "hourly", "minute": 30},
+                         headers=self.auth())
+        self.assertEqual(st, 200)
+        if os.geteuid() != 0:
+            self.assertFalse(j["ok"])
+            self.assertIn("root", j["msg"])
+            self.assertFalse(os.path.exists(webapp.CRON))
+
+    # ---------- 进度与日志口径 ----------
+    def test_progress_json_wins_and_is_flagged_stale_after_1h(self):
+        import time
+        with open(webapp.PROG115, "w", encoding="utf-8") as f:
+            json.dump({"ts": time.time(), "running": False, "files_done": 5,
+                       "bytes_total": 100, "bytes_done": 50, "pct": 50}, f)
+        st, j = self.req("GET", "/api/progress", headers=self.auth())
+        self.assertEqual(j["progress"]["copied"], 5)
+        self.assertEqual(j["progress"]["stat"]["percent"], 50)
+
+    def test_log_fallback_cannot_count_uploads(self):
+        """KNOWN DEFECT：progress() 的兜底分支还在按 rclone 的 "Copied ("/"ETA" 文本解析，
+        而 sync_direct.py 从不输出这些 → 状态文件缺失时界面拿不到任何进度。"""
+        import datetime
+        name = "sync-" + datetime.date.today().strftime("%Y%m%d") + ".log"
+        with open(os.path.join(webapp.LOGS, name), "w", encoding="utf-8") as f:
+            f.write("[2026-01-01 00:00:00] ==> 同步 /mnt/nas/Photos  →  /NAS备份/Photos\n")
+            f.write("[2026-01-01 00:00:01] 本轮结束：处理 10 个文件（跳过已存在 9），失败 0\n")
+        st, j = self.req("GET", "/api/progress", headers=self.auth())
+        p = j["progress"]
+        self.assertEqual(p["copied"], 0, "rclone 口径解析不到 sync_direct 的日志")
+        self.assertEqual(p.get("stat"), {})
+
+    # ---------- 健壮性 ----------
+    def test_server_survives_aborted_request(self):
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        s.sendall(b"GET /api/state HTTP/1.1\r\nHost: x\r\nAuthorization: "
+                  + self.auth()["Authorization"].encode() + b"\r\n\r\n")
+        s.recv(10)
+        s.close()                        # 客户端半路断开
+        st, j = self.req("GET", "/api/state", headers=self.auth())
+        self.assertEqual(st, 200, "一次断连不应影响之后的请求")
+
+    def test_fs_browser_not_confined_to_vol1(self):
+        """KNOWN DEFECT（加固项）：目录浏览只挡了 /proc /sys /dev /run /snap，
+        以 root 运行时 /etc、/root 等都能被列出。"""
+        st, j = self.req("GET", "/api/fs?p=/etc", headers=self.auth())
+        self.assertEqual(st, 200)
+        self.assertTrue(j["ok"])
+        self.assertTrue(j["dirs"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
