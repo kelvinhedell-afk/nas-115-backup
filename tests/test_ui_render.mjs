@@ -37,12 +37,12 @@ function extractFunction(name) {
   throw new Error("函数不完整：" + name);
 }
 
-const code = ["fmtSize", "currentSources", "renderCompare"].map(extractFunction).join("\n");
+const code = ["fmtSize", "fmtBytes", "currentSources", "renderCompare"].map(extractFunction).join("\n");
 
 // ---- 假 DOM ----
 function makeEnv() {
   const els = {};
-  const $ = (id) => (els[id] ||= { innerHTML: "", textContent: "", value: "" });
+  const $ = (id) => (els[id] ||= { innerHTML: "", textContent: "", value: "", style: {} });
   const api = new Function("$", code + "\nreturn {renderCompare, fmtSize, currentSources};")($);
   return { $, api, els };
 }
@@ -62,37 +62,38 @@ const cases = [
   },
   {
     name: "核对进行中（done=false）：不能当作通过",
-    payload: { ts: "2026-11-17 09:00:00", done: false,
+    payload: { ts: new Date(Date.now() - 60e3).toISOString().slice(0, 19).replace("T", " "),
+               done: false,
                sources: [{ src: "/vol1/1000/Photos", local_files: 10,
                            counts: { match: 0, missing: 0, differ: 0 }, new_files: [] }] },
-    expect: { files: ["完全一致"] },
+    expect: { files: ["没有待上传文件"] },
     defect: true,
-    note: "界面不看 done 字段，跑到一半也报绿",
+    note: "界面仍不看 done 字段：跑到一半的空结果会被渲染成绿字（遗留缺陷）",
   },
   {
     name: "风控导致核对没跑（blocked=true, sources=[]）：不能报绿",
-    payload: { ts: "2026-11-11 05:24:00", done: true, blocked: true, sources: [] },
-    expect: { files: ["完全一致"] },
-    defect: true,
-    note: "生产上 state/compare.json 现在就是这个样子（11-11 起没成功过）",
+    payload: { ts: "x", done: true, blocked: true, sources: [] },
+    expect: { meta: ["风控"] },
+    expectNot: { files: ["完全一致"] },
+    defect: false,
   },
   {
     name: "大小不一致但无缺件：必须报出来",
     payload: { ts: "x", done: true,
                sources: [{ src: "/vol1/1000/Photos", local_files: 10,
                            counts: { match: 9, missing: 0, differ: 1 }, new_files: [] }] },
-    expect: { files: ["完全一致"] },
-    defect: true,
-    note: "renderCompare 完全不看 differ，differ>0 也报绿",
+    expect: { files: ["大小不一致"] },
+    expectNot: { files: ["完全一致", "没有待上传文件"] },
+    defect: false,
   },
   {
     name: "所有源目录都读取失败（error）：必须报错，不能报绿",
     payload: { ts: "x", done: true,
                sources: [{ src: "/vol1/1000/Photos", error: "115 风控：405", local_files: 0,
                            counts: { match: 0, missing: 0, differ: 0 }, new_files: [] }] },
-    expect: { files: ["完全一致"] },
-    defect: true,
-    note: "读取失败被渲染成 ——，然后因为明细为空被当成一致",
+    expect: { files: ["不完整"] },
+    expectNot: { files: ["完全一致"] },
+    defect: false,
   },
   {
     name: "明细被截断（counts.missing=600，明细只有 500）：不能少报",
@@ -113,10 +114,9 @@ for (const c of cases) {
   api.renderCompare(c.payload, false);
   const files = els.cmpFiles.innerHTML || "";
   const meta = els.cmpMeta.textContent || "";
-  const ok = Object.entries(c.expect).every(([k, subs]) => {
-    const hay = k === "files" ? files : meta;
-    return subs.every((s) => hay.includes(s));
-  });
+  const hay = (k) => (k === "files" ? files : meta);
+  const ok = Object.entries(c.expect || {}).every(([k, subs]) => subs.every((s) => hay(k).includes(s))) &&
+             Object.entries(c.expectNot || {}).every(([k, subs]) => subs.every((s) => !hay(k).includes(s)));
   if (c.defect) {
     defects++;
     console.log((ok ? "KNOWN-DEFECT  " : "FIXED?  ") + c.name + (ok ? "" : "  <-- 行为已变，请更新用例"));

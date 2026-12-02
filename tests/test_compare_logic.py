@@ -94,14 +94,14 @@ class CompareCase(unittest.TestCase):
         self.assertEqual(item["counts"]["missing"], 1)
         self.assertEqual(item["counts"]["match"], 1)
 
-    def test_size_mismatch_has_count_but_no_file_list(self):
-        """KNOWN DEFECT：differ 只给数量，differ_files 永远是空列表，界面无法指出是哪个文件。"""
+    def test_size_mismatch_lists_differ_files(self):
+        """differ 不仅给数量，还给可操作的差异清单（path / local / remote），供"一键重传"用。"""
         self.write("a.txt", "aaaa")
         self.far.put_file(self.photo_cid, "a.txt", 9)
         os.environ["CMP_SNAPSHOT_TTL"] = "0"
         item = self.run_compare()["sources"][0]
         self.assertEqual(item["counts"]["differ"], 1)
-        self.assertEqual(item["differ_files"], [])
+        self.assertEqual(item["differ_files"], [{"path": "a.txt", "local": 4, "remote": 9}])
 
     def test_missing_detail_truncated_without_flag(self):
         """KNOWN DEFECT：明细固定截断到 500 条且不标记 truncated；
@@ -138,13 +138,13 @@ class CompareCase(unittest.TestCase):
             self.assertNotIn(key, item)
         self.assertNotIn("ok", data)
 
-    def test_blocked_compare_is_saved_as_done(self):
-        """KNOWN DEFECT：风控导致没核对任何东西时，落盘里 done=True、sources=[]，
-        界面按"没有待上传文件"渲染成"完全一致"。"""
+    def test_blocked_compare_is_saved_as_not_done(self):
+        """风控导致没核对任何东西时，落盘必须 done=False + blocked=True，
+        界面据此渲染"未核对"，不能当成"完全一致"。"""
         self.write("a.txt", "aaaa")
         cmp.blocked_left = lambda: 7200
         data = self.run_compare()
-        self.assertTrue(data["done"])
+        self.assertFalse(data["done"])
         self.assertTrue(data.get("blocked"))
         self.assertEqual(data["sources"], [])
 

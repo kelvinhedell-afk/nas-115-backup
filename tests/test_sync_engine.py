@@ -31,7 +31,28 @@ class EngineCase(unittest.TestCase):
         os.makedirs(os.path.join(self.tmp, "state"))
         os.makedirs(os.path.join(self.tmp, "logs"))
         self._saved = {k: getattr(sd, k) for k in
-                       ("ROOT", "PROG", "LOGS", "CK", "BLOCK_FILE", "cfg", "Api", "P115Client")}
+                       ("ROOT", "PROG", "LOGS", "CK", "BLOCK_FILE", "cfg", "Api", "P115Client",
+                        "Governor", "CONF")}
+        # 上传闸门按真实时钟判断"是否在 01:00-06:00 窗口内"，会让用例在
+        # 白天全部走 defer 分支、随运行时刻飘。这里换成恒定放行的替身，
+        # 闸门本身的窗口/占空比逻辑由 tests/test_governor.py 用假时钟单独测。
+        class _AllowAll(object):
+            last_reason = ""
+            def __init__(self, *a, **kw):
+                self.window = "00:00-24:00"
+                self.rate = 0
+                self.on = 0
+                self.off = 0
+                self.daily = 0
+            def wait_or_stop(self, log=print):
+                return True
+            def wait_online(self, limit=900, log=print):
+                return True
+            def pace(self, size, secs):
+                return None
+            def add(self, size):
+                return None
+        sd.Governor = _AllowAll
         sd.ROOT = self.tmp
         sd.PROG = os.path.join(self.tmp, "state", "progress115.json")
         sd.LOGS = os.path.join(self.tmp, "logs")
@@ -262,7 +283,14 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(sd.target_parts(""), [])
 
     def test_real_config_env_parses(self):
+        # 仓库里不含真实 config.env（含个人路径），只有 config.example.env；
+        # 本地装了 config.env 时优先用真实的，否则用示例文件验解析。
+        real = os.path.join(PROJECT, "config.env")
+        if not os.path.exists(real):
+            real = os.path.join(PROJECT, "config.example.env")
+        self.assertTrue(os.path.exists(real), "仓库里至少要有一个配置样例")
         sd.cfg = self._saved["cfg"]
+        sd.CONF = real
         c = sd.cfg()
         self.assertTrue(c["SOURCE_DIRS"].strip())
         self.assertTrue(len(c["SOURCE_DIRS"].strip().splitlines()) >= 1)

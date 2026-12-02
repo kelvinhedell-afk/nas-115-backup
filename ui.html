@@ -1238,23 +1238,27 @@ function renderCompare(d, running){
     '<th style="text-align:right">115 已有</th><th style="text-align:right">待上传</th><th style="text-align:right">大小不一致</th>'+
     '<th style="text-align:right">耗时</th></tr></thead><tbody>'+rows.join('')+'</tbody></table>';
   $('cmpBody').innerHTML=html;
+  var diffs=[];
+  (d.sources||[]).forEach(function(s){
+    (s.differ_files||[]).forEach(function(f){ diffs.push({src:s.src.split('/').pop(), p:f.path, l:f.local, r:f.remote}) });
+  });
   var files=[];
   d.sources.filter(function(s){return !active.length || active.indexOf(s.src)>=0}).forEach(function(s){ (s.new_files||[]).forEach(function(f){ files.push(s.src.split('/').pop()+'/'+f.path+'  ('+fmtSize(f.size)+')') }) });
   if(files.length){
     $('cmpFiles').innerHTML='<div class="sub" style="margin-bottom:6px">待上传文件（最多列 50 个，共 '+files.length+' 个）</div>'+
       '<pre>'+files.slice(0,50).join('\n')+'</pre>';
   }else{
-    $('cmpFiles').innerHTML='<div class="sub" style="color:var(--ok)">所有目录都读取成功，且没有待上传文件</div>';
+    var differTotal0=0;
+    (d.sources||[]).forEach(function(s){ differTotal0+=((s.counts||{}).differ||0) });
+    $('cmpFiles').innerHTML = differTotal0
+      ? '<div class="sub" style="color:var(--warn)">有 '+differTotal0+' 个文件两边大小不一致（点上方按钮重传）</div>'
+      : '<div class="sub" style="color:var(--ok)">所有目录都读取成功，且没有待上传文件</div>';
     if(diffs.length){
       $('cmpFiles').innerHTML='<div class="sub" style="color:var(--warn);margin-bottom:6px">有 '+diffs.length+
         ' 个文件两边大小不一致（点上方按钮重传）：</div><pre>'+
         diffs.slice(0,50).map(function(x){return x.src+'/'+x.p+'  本地 '+fmtBytes(x.l)+' / 云端 '+fmtBytes(x.r)}).join('\n')+'</pre>';
     }
   }
-  var diffs=[];
-  (d.sources||[]).forEach(function(s){
-    (s.differ_files||[]).forEach(function(f){ diffs.push({src:s.src.split('/').pop(), p:f.path, l:f.local, r:f.remote}) });
-  });
   if(diffs.length){
     $('btnRepair').style.display='inline-block';
     $('btnRepair').textContent='重传不一致文件（'+diffs.length+' 个）';
