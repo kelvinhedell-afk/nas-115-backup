@@ -49,14 +49,31 @@ cron */15   selfcheck.py    ──► 18 项自检 + 自愈 + 写活动流
 
 - **Linux**（在飞牛 fnOS / Debian 12 上验证；其它发行版一般可用）
 - **root 运行**：普通用户读不了飞牛的 `/vol1/<uid>` 数据卷（挂载带 `trimacl`）
-- **Python ≥ 3.12**（p115client 的要求）
+- **Python ≥ 3.12**（p115client 的要求；用下面的飞牛安装包时不需要自己装）
 - 一个 115 账号（网页版即可，不需要开放平台资质）
 
-## 快速开始
+## 飞牛（fnOS）一键安装包
+
+不想碰命令行就用这个：安装包自带 Python 3.12 与全部依赖，装完点桌面图标即用。
+
+1. 到 [Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载 `nas2-115-1.2.0.fpk`
+2. 飞牛桌面 → **应用中心** → 右上角「**手动安装**」→ 选择这个 .fpk → 安装
+3. 装完桌面出现「**115 自动备份**」图标，点进去用 `admin` 登录
+4. **初始密码**：安装日志里会打印；也可以在 SSH 里看
+   `sudo cat /vol1/@appdata/nas2-115/data/initial-password.txt`
+5. 登录后到「设置 → 账号与密码」改成自己的密码
+
+数据都在 `/vol1/@appdata/nas2-115/data/`（`config.env`、`web.conf`、`state/`、`logs/`）：
+升级不丢、卸载也保留。
+
+> 安装包用开发者证书签名需要飞牛开发者资质，这里发布的是**未签名包**（`fnpack --nosign`）。
+> 如果你的系统拒绝手动安装，请改用下面的源码方式，或到飞牛社区申请开发者证书后自行 `bash packaging/build-fpk.sh` 重打包。
+
+## 快速开始（源码方式）
 
 ```bash
-git clone https://github.com/<you>/<repo>.git
-cd <repo>
+git clone https://github.com/kelvinhedell-afk/nas-115-backup.git
+cd nas-115-backup
 
 python3.12 -m venv .venv
 ./.venv/bin/pip install -r requirements.txt
@@ -110,7 +127,8 @@ selfcheck.py         18 项自检 + 自愈
 activity.py          统一活动流
 governor.py          上传闸门（窗口/限速/占空/日上限）
 doh.py               DoH 解析补丁（应对 DNS 劫持）
-fnos-app/            飞牛应用打包源（fnpack）
+fnos-app/            飞牛应用骨架（manifest / cmd / 桌面入口）
+packaging/build-fpk.sh  打自包含 .fpk（内置 Python 3.12 + 依赖）
 tests/               离线测试（含 115 接口假服务器）
 state/               运行时状态（不进版本库）
 logs/                运行日志（不进版本库）

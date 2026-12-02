@@ -1,11 +1,11 @@
 appname = nas2-115
-version = 1.1.0
+version = 1.2.0
 display_name = 115 自动备份
-desc = 把 NAS 指定目录定时增量备份到 115 网盘（115 官方接口直传），带 WebUI 控制台、实时进度、文件核对与扫码登录。
+desc = 把 NAS 指定目录定时增量备份到 115 网盘（115 官方接口直传）。自带 Python 运行环境，装完即用；含 WebUI 控制台、实时进度、文件核对、扫码登录、系统快照备份与自检自愈。
 platform = all
 source = thirdparty
 maintainer = kelvinhe
-maintainer_url = https://nas.kelvinhehui.dpdns.org:5667
+maintainer_url = https://github.com/kelvinhedell-afk/nas-115-backup
 distributor = kelvinhe
 os_min_version = 1.1.0
 desktop_uidir = ui

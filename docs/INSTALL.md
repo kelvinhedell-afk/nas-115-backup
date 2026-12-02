@@ -1,6 +1,33 @@
 # 安装与首次配置
 
 > 目标读者：会用 SSH，但不熟悉本项目的朋友。全程约 20 分钟。
+> 只想点几下就用：直接看下面「方式 A」。
+
+## 方式 A：装飞牛安装包（不用命令行）
+
+1. 下载：<https://github.com/kelvinhedell-afk/nas-115-backup/releases> → `nas2-115-1.2.0.fpk`
+2. 飞牛桌面 → 应用中心 → 右上角「手动安装」→ 选这个 .fpk → 安装（约 1 分钟解包 177MB）
+3. 桌面出现「115 自动备份」→ 点开 → 账号 `admin`
+4. 初始密码：
+   ```bash
+   sudo cat /vol1/@appdata/nas2-115/data/initial-password.txt
+   ```
+   登录后到「设置 → 账号与密码」改掉。
+5. 后面的配置（115 登录、目录、定时）与方式 B 第 3 步之后完全一样。
+
+安装包结构（都在这一个包里，不联网装依赖）：
+
+| 路径 | 内容 |
+| --- | --- |
+| `<app>/target/app` | 程序代码 + WebUI |
+| `<app>/target/runtime` | 内置 Python 3.12 |
+| `<app>/target/pylib` | p115client 等依赖 |
+| `/vol1/@appdata/nas2-115/data` | 配置、状态、日志（升级/卸载都保留） |
+
+> 包是 `fnpack --nosign` 未签名版：签名需要飞牛开发者证书。若系统拒绝安装，走方式 B，
+> 或自己 `bash packaging/build-fpk.sh` 重打包。
+
+## 方式 B：源码部署
 
 ## 0. 检查环境
 

@@ -1,20 +1,93 @@
 #!/bin/bash
-# 115 自动备份 - 启停脚本
-PROJECT="$(cat "$TRIM_APPDEST/project.path" 2>/dev/null)"
-if [ -z "$PROJECT" ]; then
-  PROJECT="/vol1/@appshare/fn-deepseek-harness/自动备份网盘"
-fi
-PY="$PROJECT/.venv/bin/python"
-APP="$PROJECT/app.py"
-PORT="${TRIM_SERVICE_PORT:-8899}"
-LOG_FILE="$TRIM_PKGVAR/info.log"
-PID_FILE="$TRIM_PKGVAR/app.pid"
-SOCKET="$TRIM_APPDEST/nas2-115.sock"   # fnOS 统一网关反代用
-mkdir -p "$TRIM_PKGVAR"
+# 115 自动备份 - 启停脚本（自包含安装包）
+#   代码: $TRIM_APPDEST/app     运行环境: $TRIM_APPDEST/runtime    依赖: $TRIM_APPDEST/pylib
+#   数据: $TRIM_PKGVAR/data    （config.env / web.conf / state / logs 持久在卷里，升级不丢）
+set -u
 
-log_msg() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"; }
+MAIN_DIR="$(cd "$(dirname "$0")" && pwd)"
+BASEDIR="$(dirname "$MAIN_DIR")"
+APPDIR="$BASEDIR/target/app"
+RUNTIME="$BASEDIR/target/runtime"
+PYLIB="$BASEDIR/target/pylib"
+VARDIR="${TRIM_PKGVAR:-$BASEDIR/var}"
+DATA="$VARDIR/data"
+PORT="${TRIM_SERVICE_PORT:-8899}"
+LOG_FILE="$VARDIR/info.log"
+PID_FILE="$VARDIR/app.pid"
+SOCKET="$BASEDIR/target/nas2-115.sock"
+
+mkdir -p "$VARDIR" "$DATA/state" "$DATA/logs"
+log_msg() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE" 2>/dev/null; }
 check_process() { local pid="$1"; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }
 port_busy() { ss -ltn 2>/dev/null | grep -q ":$PORT "; }
+
+rand_pass() {
+  local s=""
+  s=$(head -c 64 /dev/urandom 2>/dev/null | base64 | tr -dc 'A-Za-z0-9' | cut -c1-10)
+  [ -n "$s" ] || s=$(date +%s%N | md5sum | cut -c1-10)
+  printf '%s' "$s"
+}
+
+# 把代码目录里的数据项迁到卷内 data/ 并改成软链接（首次安装、老包升级都会走）
+ensure_data() {
+  local name src dst
+  for name in state logs; do
+    src="$APPDIR/$name"; dst="$DATA/$name"
+    mkdir -p "$dst"
+    if [ -e "$src" ] && [ ! -L "$src" ]; then
+      cp -a "$src/." "$dst/" 2>/dev/null || true
+      rm -rf "$src"
+    fi
+    [ -L "$src" ] || ln -sfn "$dst" "$src" 2>/dev/null || true
+  done
+  for name in config.env web.conf; do
+    src="$APPDIR/$name"; dst="$DATA/$name"
+    if [ -e "$src" ] && [ ! -L "$src" ]; then
+      [ -e "$dst" ] || cp -a "$src" "$dst" 2>/dev/null || true
+      rm -f "$src"
+    fi
+    [ -L "$src" ] || ln -sfn "$dst" "$src" 2>/dev/null || true
+  done
+  # 旧版（1.1.x）把配置与状态放在 project.path 指向的目录里：首次升级时迁过来
+  if [ ! -s "$DATA/config.env" ] && [ -r "$APPDIR/project.path" ]; then
+    LEGACY=$(head -n 1 "$APPDIR/project.path" | tr -d '\r')
+    if [ -n "$LEGACY" ] && [ -d "$LEGACY" ]; then
+      cp -a "$LEGACY/config.env" "$DATA/config.env" 2>/dev/null || true
+      [ -s "$DATA/web.conf" ] || cp -a "$LEGACY/web.conf" "$DATA/web.conf" 2>/dev/null || true
+      cp -a "$LEGACY/state/." "$DATA/state/" 2>/dev/null || true
+      cp -a "$LEGACY/logs/." "$DATA/logs/" 2>/dev/null || true
+      [ -s "$DATA/config.env" ] && log_msg "已从旧版目录迁移配置与状态：$LEGACY"
+    fi
+  fi
+  [ -s "$DATA/config.env" ] || { [ -f "$APPDIR/config.example.env" ] && cp -a "$APPDIR/config.example.env" "$DATA/config.env"; }
+  if [ ! -s "$DATA/web.conf" ]; then
+    local pw pwfile
+    pw=$(rand_pass)
+    printf '{"port":8899,"user":"admin","pass":"%s"}' "$pw" > "$DATA/web.conf"
+    chmod 600 "$DATA/web.conf"
+    pwfile="$DATA/initial-password.txt"
+    printf '%s\n' "$pw" > "$pwfile"
+    chmod 600 "$pwfile"
+    log_msg "首次安装：WebUI 初始账号 admin / 密码 $pw（同时写在 $pwfile）"
+  fi
+  chmod 600 "$DATA/config.env" 2>/dev/null || true
+}
+
+# 生成 .venv/bin/python 启动器（app.py 与各脚本都按这个路径调用解释器）
+ensure_runner() {
+  mkdir -p "$APPDIR/.venv/bin"
+  cat > "$APPDIR/.venv/bin/python" <<'RUNNER'
+#!/bin/sh
+APPDIR=$(cd "$(dirname "$0")/../.." && pwd)
+BASE=$(cd "$APPDIR/.." && pwd)
+RT="$BASE/runtime"
+PL="$BASE/pylib"
+LD_LIBRARY_PATH="$RT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" PYTHONHOME="$RT" PYTHONPATH="$PL${PYTHONPATH:+:$PYTHONPATH}" exec "$RT/bin/python3.12" "$@"
+RUNNER
+  chmod 755 "$APPDIR/.venv/bin/python"
+}
+
+prepare() { ensure_runner; ensure_data; }
 
 status() {
   local pid=""
@@ -26,14 +99,15 @@ status() {
 
 start_process() {
   if status; then return 0; fi
-  if [ ! -x "$PY" ]; then
-    echo "找不到 Python 运行环境：$PY" > "$TRIM_TEMP_LOGFILE" 2>/dev/null
-    log_msg "missing venv: $PY"
+  prepare
+  if [ ! -x "$APPDIR/.venv/bin/python" ]; then
+    echo "缺少内置 Python 运行环境" > "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null
+    log_msg "missing runtime: $RUNTIME"
     return 1
   fi
-  log_msg "Starting $APP ..."
-  cd "$PROJECT" || return 1
-  NAS2115_SOCKET="$SOCKET" setsid "$PY" "$APP" >> "$LOG_FILE" 2>&1 &
+  log_msg "starting $APPDIR/app.py (port $PORT)"
+  cd "$APPDIR" || return 1
+  NAS2115_SOCKET="$SOCKET" NAS2115_DATA="$DATA" setsid "$APPDIR/.venv/bin/python" "$APPDIR/app.py" >> "$LOG_FILE" 2>&1 &
   printf "%s" "$!" > "$PID_FILE"
   sleep 2
   if status; then log_msg "started pid=$(cat "$PID_FILE")"; return 0; fi
@@ -42,7 +116,7 @@ start_process() {
 }
 
 stop_process() {
-  log_msg "Stopping ..."
+  log_msg "stopping"
   local pid=""
   [ -r "$PID_FILE" ] && pid=$(head -n 1 "$PID_FILE" | tr -d '[:space:]')
   if check_process "$pid"; then
@@ -51,16 +125,17 @@ stop_process() {
     while check_process "$pid" && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done
     check_process "$pid" && kill -9 "$pid" 2>/dev/null
   else
-    pkill -f "$PROJECT/app.py" 2>/dev/null
+    pkill -f "$APPDIR/app.py" 2>/dev/null
   fi
   rm -f "$PID_FILE"
   rm -f "$SOCKET" 2>/dev/null
   return 0
 }
 
-case "$1" in
+case "${1:-}" in
   start)   start_process; exit $? ;;
   stop)    stop_process; exit $? ;;
   status)  if status; then exit 0; else exit 3; fi ;;
+  prepare) prepare; exit 0 ;;
   *)       exit 1 ;;
 esac

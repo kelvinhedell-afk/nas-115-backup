@@ -1,7 +1,27 @@
 #!/bin/bash
-# 安装后：停掉旧的 systemd 版本，避免端口冲突
+# 安装后：初始化卷内数据目录、生成 WebUI 初始密码、停用旧 systemd 版本
+set -u
+MAIN_DIR="$(cd "$(dirname "$0")" && pwd)"
+BASEDIR="$(dirname "$MAIN_DIR")"
+VARDIR="${TRIM_PKGVAR:-$BASEDIR/var}"
+LOG="$VARDIR/info.log"
+mkdir -p "$VARDIR"
+echo "$(date '+%Y-%m-%d %H:%M:%S') - install_callback start" >> "$LOG" 2>/dev/null
+
+bash "$MAIN_DIR/main" prepare >> "$LOG" 2>&1 || true
+
+PWFILE="$VARDIR/data/initial-password.txt"
+if [ -s "$PWFILE" ]; then
+  echo "=============================================="
+  echo " 115 自动备份 —— WebUI 初始账号： admin"
+  echo " 初始密码： $(cat "$PWFILE")"
+  echo " 安装完成后在飞牛桌面点击「115 自动备份」图标进入。"
+  echo " 登录后请到「设置 → 账号与密码」修改。"
+  echo "=============================================="
+fi
+
 if systemctl list-unit-files 2>/dev/null | grep -q '^nas2-115-web.service'; then
   systemctl disable --now nas2-115-web >/dev/null 2>&1 || true
-  echo "已停用旧的 systemd 服务 nas2-115-web（改由应用中心管理）" >> "$TRIM_PKGVAR/info.log" 2>/dev/null
+  echo "$(date '+%Y-%m-%d %H:%M:%S') - 已停用旧的 systemd 服务 nas2-115-web" >> "$LOG" 2>/dev/null
 fi
 exit 0

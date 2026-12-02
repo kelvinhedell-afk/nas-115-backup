@@ -1,3 +1,7 @@
 #!/bin/bash
-# 升级后 —— 无额外处理
+# 升级后：确保数据目录与启动器就位（配置与状态在卷内 data/，升级不丢）
+set -u
+MAIN_DIR="$(cd "$(dirname "$0")" && pwd)"
+VARDIR="${TRIM_PKGVAR:-$(dirname "$(dirname "$MAIN_DIR")")/var}"
+bash "$MAIN_DIR/main" prepare >> "$VARDIR/info.log" 2>&1 || true
 exit 0
