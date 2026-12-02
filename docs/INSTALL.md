@@ -27,6 +27,21 @@
 > 包是 `fnpack --nosign` 未签名版：签名需要飞牛开发者证书。若系统拒绝安装，走方式 B，
 > 或自己 `bash packaging/build-fpk.sh` 重打包。
 
+### 从源码部署升级到安装包
+
+直接用应用中心的「手动安装」装新版即可，**不用先卸载**（同一个 appname 覆盖安装 = 升级）。
+安装时脚本会自动：
+
+- 从旧目录（`project.path` 指向处，或 `data/legacy.path`，或限定范围搜索带
+  `SOURCE_DIRS` 的 `config.env`）把 `config.env`、`web.conf`、`state/`、`logs/` 迁到
+  `/vol1/@appdata/nas2-115/data`；
+- 体积大的目录（如 `state/snapshots` 里的历史归档，常见几十 GB）**只建软链接、不复制**，
+  所以旧目录**不要删**；
+- 迁移完自动启动服务（幂等，已在运行就跳过），桌面图标随即可用。
+
+升级后如果 WebUI 变成「首次安装」样子（登录不上、要重新扫码），说明旧目录没被找到：
+填 `/vol1/@appdata/nas2-115/data/legacy.path` 指向旧目录后重启应用即可重新迁移。
+
 ## 方式 B：源码部署
 
 ## 0. 检查环境

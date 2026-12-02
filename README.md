@@ -66,6 +66,12 @@ cron */15   selfcheck.py    ──► 18 项自检 + 自愈 + 写活动流
 数据都在 `/vol1/@appdata/nas2-115/data/`（`config.env`、`web.conf`、`state/`、`logs/`）：
 升级不丢、卸载也保留。
 
+**从源码部署 / 1.1.x 升级**：装新版时会自动找旧目录（`project.path` 指向的位置），把
+`config.env`、`web.conf`、`state/`、`logs/` 迁进上面的 data 目录，并把旧路径记在
+`data/legacy.path`。其中体积大的目录（如 `state/snapshots` 的历史归档，常见几十 GB）
+**不复制**，只在新位置建软链接指回原目录——所以旧目录请保留，删掉它那些归档就没了。
+迁移完会自动把服务拉起来（幂等，已在运行就跳过）。
+
 > 安装包用开发者证书签名需要飞牛开发者资质，这里发布的是**未签名包**（`fnpack --nosign`）。
 > 如果你的系统拒绝手动安装，请改用下面的源码方式，或到飞牛社区申请开发者证书后自行 `bash packaging/build-fpk.sh` 重打包。
 

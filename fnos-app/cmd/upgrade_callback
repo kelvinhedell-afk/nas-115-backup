@@ -1,7 +1,8 @@
 #!/bin/bash
-# 升级后：确保数据目录与启动器就位（配置与状态在卷内 data/，升级不丢）
+# 升级后：确保数据目录与启动器就位，然后把服务拉起来（幂等：已在运行会跳过）
 set -u
 MAIN_DIR="$(cd "$(dirname "$0")" && pwd)"
 VARDIR="${TRIM_PKGVAR:-$(dirname "$(dirname "$MAIN_DIR")")/var}"
 bash "$MAIN_DIR/main" prepare >> "$VARDIR/info.log" 2>&1 || true
+bash "$MAIN_DIR/main" start >> "$VARDIR/info.log" 2>&1 || true
 exit 0

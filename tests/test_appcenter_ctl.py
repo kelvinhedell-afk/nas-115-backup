@@ -96,13 +96,15 @@ class CtlCase(unittest.TestCase):
                 pass
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def ctl_run(self, action, timeout=25):
+    def ctl_run(self, action, timeout=25, extra_env=None):
         env = dict(os.environ,
                    TRIM_APPDEST=self.pkg,
                    TRIM_PKGVAR=self.var,
                    TRIM_SERVICE_PORT=str(self.port),
                    TRIM_TEMP_LOGFILE=os.path.join(self.tmp, "temp.log"),
                    TRIM_APPNAME="nas2-115")
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(["/bin/bash", self.ctl, action], env=env,
                              capture_output=True, text=True, timeout=timeout)
 
@@ -122,6 +124,42 @@ class CtlCase(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         pid2 = open(os.path.join(self.var, "app.pid")).read().strip()
         self.assertEqual(pid1, pid2, "重复 start 不应再起一个实例")
+
+    def test_prepare_migrates_legacy_dir_and_links_big_ones(self):
+        """从旧版（源码部署）升级：小文件复制进 data/，大目录（如 snapshots 归档）
+        只建软链接，避免把几十 GB 归档复制一份。"""
+        legacy = os.path.join(self.tmp, "legacy")
+        os.makedirs(os.path.join(legacy, "state", "snapshots"))
+        os.makedirs(os.path.join(legacy, "logs"))
+        pairs = {
+            os.path.join(legacy, "config.env"): 'SOURCE_DIRS="/data/a"\n',
+            os.path.join(legacy, "web.conf"): '{"port": 8899, "user": "admin", "pass": "pw"}',
+            os.path.join(legacy, "state", "progress115.json"): '{"pct": 42}',
+            os.path.join(legacy, "state", "snapshots", "big.tar.zst"): "x" * 4096,
+            os.path.join(legacy, "logs", "sync-1.log"): "hello\n",
+        }
+        for path, content in pairs.items():
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+        with open(os.path.join(self.app, "project.path"), "w", encoding="utf-8") as f:
+            f.write(legacy)
+
+        # 阈值 0：所有目录都按"大目录"处理，确保不复制归档
+        r = self.ctl_run("prepare", extra_env={"NAS2115_MIGRATE_BIG_MB": "0"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        data = os.path.join(self.var, "data")
+        with open(os.path.join(data, "config.env"), encoding="utf-8") as f:
+            self.assertIn("/data/a", f.read())
+        with open(os.path.join(data, "state", "progress115.json"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), '{"pct": 42}')
+        with open(os.path.join(data, "logs", "sync-1.log"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "hello\n")
+        snap = os.path.join(data, "state", "snapshots")
+        self.assertTrue(os.path.islink(snap), "大目录应保留原位置并软链接，而不是复制")
+        self.assertEqual(os.path.realpath(snap), os.path.realpath(os.path.join(legacy, "state", "snapshots")))
+        with open(os.path.join(data, "legacy.path"), encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), legacy)
 
     def test_stop_closes_port_and_removes_pid(self):
         self.ctl_run("start")
@@ -155,13 +193,13 @@ class CtlCase(unittest.TestCase):
                 body = f.read()
             self.assertNotIn("cron", body)
 
-    def test_upgrade_callback_does_not_restart_service(self):
-        """升级回调只做 prepare（补启动器/迁移数据），不能重启服务或起进程。"""
+    def test_upgrade_callback_does_not_touch_other_services(self):
+        """升级回调只碰自己：prepare + 幂等 start，不能 systemctl restart 别的服务。"""
         with open(os.path.join(PROJECT, "fnos-app", "cmd", "upgrade_callback"), encoding="utf-8") as f:
             body = f.read()
         self.assertNotIn("systemctl restart", body)
-        self.assertNotIn('main" start', body)
-        self.assertNotIn("main start", body)
+        self.assertNotIn("systemctl start", body)
+        self.assertIn("prepare", body)
 
     def test_install_callback_disables_legacy_systemd(self):
         with open(os.path.join(PROJECT, "fnos-app", "cmd", "install_callback"), encoding="utf-8") as f:

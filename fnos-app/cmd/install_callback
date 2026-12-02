@@ -9,6 +9,8 @@ mkdir -p "$VARDIR"
 echo "$(date '+%Y-%m-%d %H:%M:%S') - install_callback start" >> "$LOG" 2>/dev/null
 
 bash "$MAIN_DIR/main" prepare >> "$LOG" 2>&1 || true
+# 幂等启动：应用中心没有自动拉起时，桌面图标也能直接打开
+bash "$MAIN_DIR/main" start >> "$LOG" 2>&1 || true
 
 PWFILE="$VARDIR/data/initial-password.txt"
 if [ -s "$PWFILE" ]; then

@@ -28,6 +28,42 @@ rand_pass() {
   printf '%s' "$s"
 }
 
+# 找到旧版（源码部署 / 1.1.x）的数据目录：project.path → data/legacy.path → 有限范围兜底搜索
+find_legacy() {
+  local p="" c d
+  if [ -r "$APPDIR/project.path" ]; then p=$(head -n 1 "$APPDIR/project.path" | tr -d '\r'); fi
+  if [ -z "$p" ] && [ -r "$DATA/legacy.path" ]; then p=$(head -n 1 "$DATA/legacy.path" | tr -d '\r'); fi
+  if [ -z "$p" ]; then
+    for c in /vol1/@appshare/*/config.env /vol1/@appshare/*/*/config.env /vol1/1000/*/config.env; do
+      [ -f "$c" ] || continue
+      grep -q '^SOURCE_DIRS=' "$c" 2>/dev/null || continue
+      d=$(dirname "$c")
+      [ -d "$d/state" ] || continue
+      p="$d"
+      break
+    done
+  fi
+  printf '%s' "$p"
+}
+
+# 把旧目录内容迁到 dst：小项复制，大目录（>= 阈值 MB）保留原位置并软链接，避免复制几十 GB 归档
+migrate_dir() {
+  local src="$1" dst="$2" th="${3:-${NAS2115_MIGRATE_BIG_MB:-200}}" e n sz
+  for e in "$src"/* "$src"/.[!.]*; do
+    [ -e "$e" ] || continue
+    n=$(basename "$e")
+    if [ -e "$dst/$n" ] || [ -L "$dst/$n" ]; then continue; fi
+    sz=$(du -sm "$e" 2>/dev/null | cut -f1)
+    sz="${sz:-0}"
+    if [ -d "$e" ] && [ "$sz" -ge "$th" ]; then
+      ln -sfn "$e" "$dst/$n" 2>/dev/null || true
+      log_msg "迁移：$n 共 ${sz}MB，保留原位置并软链接"
+    else
+      cp -a "$e" "$dst/" 2>/dev/null || true
+    fi
+  done
+}
+
 # 把代码目录里的数据项迁到卷内 data/ 并改成软链接（首次安装、老包升级都会走）
 ensure_data() {
   local name src dst
@@ -48,16 +84,15 @@ ensure_data() {
     fi
     [ -L "$src" ] || ln -sfn "$dst" "$src" 2>/dev/null || true
   done
-  # 旧版（1.1.x）把配置与状态放在 project.path 指向的目录里：首次升级时迁过来
-  if [ ! -s "$DATA/config.env" ] && [ -r "$APPDIR/project.path" ]; then
-    LEGACY=$(head -n 1 "$APPDIR/project.path" | tr -d '\r')
-    if [ -n "$LEGACY" ] && [ -d "$LEGACY" ]; then
-      cp -a "$LEGACY/config.env" "$DATA/config.env" 2>/dev/null || true
-      [ -s "$DATA/web.conf" ] || cp -a "$LEGACY/web.conf" "$DATA/web.conf" 2>/dev/null || true
-      cp -a "$LEGACY/state/." "$DATA/state/" 2>/dev/null || true
-      cp -a "$LEGACY/logs/." "$DATA/logs/" 2>/dev/null || true
-      [ -s "$DATA/config.env" ] && log_msg "已从旧版目录迁移配置与状态：$LEGACY"
-    fi
+  # 旧版（源码部署 / 1.1.x）把配置与状态放在别处：首次升级时迁过来
+  LEGACY=$(find_legacy)
+  if [ -n "$LEGACY" ] && [ -d "$LEGACY" ] && [ "$LEGACY" != "$APPDIR" ]; then
+    [ -s "$DATA/config.env" ] || cp -a "$LEGACY/config.env" "$DATA/config.env" 2>/dev/null || true
+    [ -s "$DATA/web.conf" ] || cp -a "$LEGACY/web.conf" "$DATA/web.conf" 2>/dev/null || true
+    [ -d "$LEGACY/state" ] && migrate_dir "$LEGACY/state" "$DATA/state"
+    [ -d "$LEGACY/logs" ] && migrate_dir "$LEGACY/logs" "$DATA/logs"
+    printf '%s\n' "$LEGACY" > "$DATA/legacy.path" 2>/dev/null || true
+    log_msg "已从旧版目录迁移配置与状态：$LEGACY"
   fi
   [ -s "$DATA/config.env" ] || { [ -f "$APPDIR/config.example.env" ] && cp -a "$APPDIR/config.example.env" "$DATA/config.env"; }
   if [ ! -s "$DATA/web.conf" ]; then
