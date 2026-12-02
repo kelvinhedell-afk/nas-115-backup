@@ -67,20 +67,22 @@ def port_closed(port, timeout=8.0):
 
 class CtlCase(unittest.TestCase):
     def setUp(self):
+        # 模拟安装后的布局：<pkg>/cmd/main + <pkg>/target/{app,runtime,pylib}
         self.tmp = tempfile.mkdtemp(prefix="nas2115-ctl-")
         self.pkg = os.path.join(self.tmp, "pkg")
         self.var = os.path.join(self.tmp, "var")
-        self.proj = os.path.join(self.tmp, "proj")
-        os.makedirs(self.pkg)
-        os.makedirs(self.var)
-        os.makedirs(os.path.join(self.proj, ".venv", "bin"))
-        self.ctl = os.path.join(self.pkg, "main")
+        self.app = os.path.join(self.pkg, "target", "app")
+        rt_bin = os.path.join(self.pkg, "target", "runtime", "bin")
+        self.ctl = os.path.join(self.pkg, "cmd", "main")
+        for d in (self.pkg, self.var, self.app, rt_bin, os.path.dirname(self.ctl),
+                  os.path.join(self.pkg, "target", "pylib")):
+            os.makedirs(d, exist_ok=True)
         shutil.copy(CTL_SRC, self.ctl)
         os.chmod(self.ctl, 0o755)
-        with open(os.path.join(self.pkg, "project.path"), "w", encoding="utf-8") as f:
-            f.write(self.proj)
-        os.symlink(sys.executable, os.path.join(self.proj, ".venv", "bin", "python"))
-        with open(os.path.join(self.proj, "app.py"), "w", encoding="utf-8") as f:
+        # 假运行环境：runtime/bin/python3.12 指向当前解释器（没有 lib/ 时启动器不会设 PYTHONHOME）
+        py = os.path.join(rt_bin, "python3.12")
+        os.symlink(sys.executable, py)
+        with open(os.path.join(self.app, "app.py"), "w", encoding="utf-8") as f:
             f.write(MINI_APP)
         self.port = free_port()
         self.squatter = None
@@ -154,9 +156,12 @@ class CtlCase(unittest.TestCase):
             self.assertNotIn("cron", body)
 
     def test_upgrade_callback_does_not_restart_service(self):
+        """升级回调只做 prepare（补启动器/迁移数据），不能重启服务或起进程。"""
         with open(os.path.join(PROJECT, "fnos-app", "cmd", "upgrade_callback"), encoding="utf-8") as f:
             body = f.read()
-        self.assertNotIn("main", body.replace("#!/bin/bash", ""))
+        self.assertNotIn("systemctl restart", body)
+        self.assertNotIn('main" start', body)
+        self.assertNotIn("main start", body)
 
     def test_install_callback_disables_legacy_systemd(self):
         with open(os.path.join(PROJECT, "fnos-app", "cmd", "install_callback"), encoding="utf-8") as f:
