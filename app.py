@@ -5,6 +5,11 @@ import base64, hmac, json, os, re, signal, subprocess, sys, time, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
+try:
+    import notifier
+except Exception:          # 缺模块也不能让 WebUI 起不来
+    notifier = None
+
 ROOT = os.path.dirname(os.path.abspath(__file__))
 CONF = os.path.join(ROOT, "config.env")
 WEBC = os.path.join(ROOT, "web.conf")
@@ -27,7 +32,9 @@ DEFAULTS = dict(TARGET_ROOT="cd2:/115open/NAS备份", CD2_URL="http://127.0.0.1:
                 CD2_USER="", CD2_PASS="", DELETE_EXTRA="0", TRANSFERS="2", CHECKERS="4",
                 BWLIMIT="20M", SOURCE_DIRS="", EXCLUDES="@eaDir #recycle .DS_Store Thumbs.db *.tmp *.part",
                 COMPARE_AFTER="1", UPLOAD_WINDOW="01:00-06:00", UPLOAD_RATE="3M",
-                DUTY_ON="45", DUTY_OFF="15", DAILY_MAX_GB="40", REBOOT_WINDOW="", UPLINK_MBPS="150")
+                DUTY_ON="45", DUTY_OFF="15", DAILY_MAX_GB="40", REBOOT_WINDOW="", UPLINK_MBPS="150",
+                PUSHPLUS_TOKEN="", PUSH_LEVEL="warn", PUSH_DAILY_MAX="30",
+                PUSH_DEDUPE_MIN="30", PUSH_ENABLED="1")
 
 
 def read_web():
@@ -96,7 +103,14 @@ def write_cfg(cfg):
             '# 路由器每日重启时段（如 "03:30-03:35"），空串=不处理\n'
             'REBOOT_WINDOW="' + q(cfg.get("REBOOT_WINDOW", "")) + '"\n'
             '# 家宽上行带宽（Mbps），用于页面显示占用比例\n'
-            "UPLINK_MBPS=" + str(int(float(str(cfg.get("UPLINK_MBPS", "150")).strip() or 150))) + "\n")
+            "UPLINK_MBPS=" + str(int(float(str(cfg.get("UPLINK_MBPS", "150")).strip() or 150))) + "\n\n"
+            "# ===== 告警推送（PushPlus）=====\n"
+            'PUSHPLUS_TOKEN="' + q(cfg.get("PUSHPLUS_TOKEN", "")) + '"\n'
+            'PUSH_LEVEL="' + q(cfg.get("PUSH_LEVEL", "warn")) + '"\n'
+            "PUSH_DAILY_MAX=" + str(int(float(str(cfg.get("PUSH_DAILY_MAX", "30")).strip() or 30))) + "\n"
+            "PUSH_DEDUPE_MIN=" + str(int(float(str(cfg.get("PUSH_DEDUPE_MIN", "30")).strip() or 30))) + "\n"
+            "PUSH_ENABLED=" + ("1" if str(cfg.get("PUSH_ENABLED", "1")).strip().lower()
+                               not in ("0", "false", "off", "") else "0") + "\n")
     with open(CONF, "w", encoding="utf-8") as f:
         f.write(body)
     os.chmod(CONF, 0o600)
@@ -141,15 +155,17 @@ def syncing():
     return procs_running("sync-to-115.sh", "sync_direct.py")
 
 
-def _spawn(args, out):
+def _spawn(args, out, env=None):
     try:
         return subprocess.Popen(args, stdout=out, stderr=out, stdin=subprocess.DEVNULL,
-                                start_new_session=True, cwd=ROOT)
+                                start_new_session=True, cwd=ROOT,
+                                env=dict(os.environ, **(env or {})))
     except Exception:
         return None
 
 
-def start_sync():
+def start_sync(manual=True):
+    """manual=True：网页上点「立即同步」，忽略上传时间窗/每日配额（限速仍生效）。"""
     pids = syncing()
     if pids:
         return False, "已经在同步中（PID " + ", ".join(str(p) for p in pids[:3]) + "），要重跑请先点“停止”"
@@ -158,17 +174,20 @@ def start_sync():
     # 优先用 systemd 独立 scope 启动，这样重启 WebUI 不会杀掉正在跑的同步
     use_direct = os.path.exists(VENV_PY) and os.path.exists(SYNC_PY) and os.path.exists(COOKIES)
     cmdv = [VENV_PY, SYNC_PY] if use_direct else ["/bin/bash", SYNC]
+    envv = {"NAS2115_MANUAL": "1"} if manual else {}
     unit = "nas2-115-sync-" + str(int(time.time()))
+    note = "（手动：忽略时间窗/每日配额，限速仍生效）" if manual else "（定时：按时间窗与配额）"
     if os.geteuid() == 0 and os.path.exists("/usr/bin/systemd-run"):
-        _spawn(["systemd-run", "--scope", "--collect", "-q", "--unit", unit,
-                "--"] + cmdv, out)
+        extra = ["--setenv=NAS2115_MANUAL=1"] if manual else []
+        _spawn(["systemd-run", "--scope", "--collect", "-q", "--unit", unit] + extra +
+               ["--"] + cmdv, out, envv)
         time.sleep(1.2)
         if syncing():
-            return True, "已启动（直传 115，独立 scope: " + unit + "）"
-    p = _spawn(cmdv, out)
+            return True, "已启动（直传 115，独立 scope: " + unit + "）" + note
+    p = _spawn(cmdv, out, envv)
     time.sleep(0.8)
     if p:
-        return True, "已启动（PID " + str(p.pid) + "）"
+        return True, "已启动（PID " + str(p.pid) + "）" + note
     return False, "启动失败"
 
 
@@ -926,7 +945,15 @@ class Handler(BaseHTTPRequestHandler):
                                         "restore_progress": read_json(os.path.join(ROOT, "state", "restore_progress.json"), None),
                                         "restore_running": restore_running(),
                                         "restore_inbox": RESTORE_INBOX,
+                                        "notify": notifier.status() if notifier else {"token_set": False},
+                                        "alerts": notifier.recent(12) if notifier else [],
                                         "today": "sync-" + datetime.date.today().strftime("%Y%m%d") + ".log"})
+            if u.path == "/api/alerts":
+                try:
+                    n = int((q.get("n") or ["50"])[0] or 50)
+                except Exception:
+                    n = 50
+                return self._send(200, {"ok": True, "items": notifier.recent(max(1, min(n, 300))) if notifier else []})
             if u.path == "/api/log":
                 name = (q.get("f") or [""])[0]
                 if not re.match(r"^[\w.\-]+$", name):
@@ -1045,7 +1072,26 @@ class Handler(BaseHTTPRequestHandler):
                 write_cfg(cur)
                 return self._send(200, {"ok": True, "msg": "配置已保存，下一轮同步生效"})
             if pth == "/api/run":
-                return self._send(200, dict(zip(("ok", "msg"), start_sync())))
+                return self._send(200, dict(zip(("ok", "msg"),
+                                                start_sync(manual=bool(data.get("manual", True))))))
+            if pth == "/api/notify/test":
+                if not notifier:
+                    return self._send(200, {"ok": False, "msg": "推送模块缺失"})
+                return self._send(200, notifier.selftest())
+            if pth == "/api/notify/save":
+                cur = read_cfg()
+                m = {"token": "PUSHPLUS_TOKEN", "level": "PUSH_LEVEL",
+                     "daily_max": "PUSH_DAILY_MAX", "dedupe_min": "PUSH_DEDUPE_MIN",
+                     "enabled": "PUSH_ENABLED"}
+                changed = 0
+                for src, dst in m.items():
+                    if src in data:
+                        cur[dst] = str(data[src])
+                        changed += 1
+                if not changed:
+                    return self._send(400, {"ok": False, "msg": "没有可保存的字段"})
+                write_cfg(cur)
+                return self._send(200, {"ok": True, "msg": "告警设置已保存"})
             if pth == "/api/stop":
                 return self._send(200, dict(zip(("ok", "msg"), stop_sync())))
             if pth == "/api/compare/repair":

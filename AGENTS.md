@@ -53,14 +53,19 @@ H=http://127.0.0.1:8899
 curl $A $H/api/state                    # 读全部状态 + 当前配置（先看这个）
 curl $A -X POST -d '{"SOURCE_DIRS":"/vol1/1000/Photos\n/vol1/1000/Documents"}' $H/api/config
 curl $A -X POST -d '{"enabled":true,"hour":1,"minute":10}' $H/api/cron
-curl $A -X POST -d '{}' $H/api/run      # 立刻跑一轮（不等定时）
+curl $A -X POST -d '{}' $H/api/run      # 立刻跑一轮（手动：忽略时间窗/配额/占空比，只保留限速）
+curl $A -X POST -d '{"manual":false}' $H/api/run   # 按定时任务的规则跑（会被窗口拦）
 curl $A $H/api/progress                 # 实时进度：pct / speed / current / errors
 curl $A $H/api/health                   # 健康（200 才代表真起来了）
 curl $A $H/api/selfcheck                # 18 项自检结果 + 自动修复记录
 curl $A $H/api/activity?n=20            # 最近活动中文描述
 curl $A "$H/api/log?f=compare.log"      # 指定日志；不带 f 返回可选文件列表
+curl $A "$H/api/alerts?n=20"             # 最近告警（等级、是否已推送、未推原因）
 ```
 
+- 告警推送（PushPlus）——异常自动推微信，等级与处置见 [docs/ALERTS.md](docs/ALERTS.md)：
+  `POST /api/notify/save` 保存 token/阈值/日上限/去重窗口，`POST /api/notify/test` 立刻发一条测试。
+  token 只有用户能拿到（微信扫码登录 pushplus.plus 后「一对一推送」复制），**不要替用户注册或逆向登录**。
 - 认证是 **HTTP Basic**（`admin` + 密码）。
 - 扫码头：`POST /api/qr/start` → 界面显示二维码 → 人扫 → `POST /api/qr/stop`。
 - 已有 Cookie 的话：`POST /api/cookie` 传 115 的 Cookie JSON，可跳过扫码。
@@ -93,6 +98,8 @@ curl $A "$H/api/log?f=compare.log"      # 指定日志；不带 f 返回可选�
 | 同步立刻退出、写 `state/blocked_until` | 115 返回 405（IP 级风控） | 等 2 小时自动解；急的话 `POST /api/unblock` |
 | 上传说成功但 115 里查不到 | 用了 CloudDrive2 WebDAV（幻影缓存，已证伪） | 只能走本项目的直传 API |
 | 域名解析到 `198.18.x` | 本机 DNS 被劫持 | `doh.py` 已自动绕过，不要手改 `/etc/hosts` |
+| 点了「立即同步」没动静 | 旧版把手动任务也按时间窗拦了 | 1.3.2+ 手动任务忽略窗口/配额/占空比；看 `/api/progress` 的 `msg` |
+| 微信收不到告警 | token 没填 / 等级高于阈值 / 触发去重 | `/api/alerts` 看每条 `why`；`/api/notify/test` 验通道 |
 | 定时任务不执行 | cron 指向旧目录 / 缺失 | `POST /api/selfcheck/run`，C2 会按当前目录重建 |
 | 网页登录不上 | 密码在 `web.conf`（600） | `sudo cat <dir>/initial-password.txt`；改密码走「设置 → 账号与密码」 |
 
@@ -131,6 +138,8 @@ curl $A "$H/api/log?f=compare.log"      # 指定日志；不带 f 返回可选�
 ├── snapshot_incr.py  清单比对与增量打包
 ├── backup_system.py  系统配置备份（周任务 + 云端回读）
 ├── selfcheck.py      18 项自检 + 自愈（cron 每 15 分钟）
+├── logkit.py         分级日志（每行带 [信息]/[警告]/[错误] 标签）
+├── notifier.py       告警去重 / 每日上限 / PushPlus 推送（activity.emit 是总入口）
 ├── governor.py       上传闸门（窗口/限速/占空比/日上限）
 ├── restore.py        恢复（基线 + 增量链 + 删除清单）
 ├── doctor.py         环境体检（§0 就是它）

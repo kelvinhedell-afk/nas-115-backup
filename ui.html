@@ -183,6 +183,15 @@ html[data-theme="light"] pre{background:#0f172a;color:#e2e8f0}
   </div>
 
   <div class="card c12">
+    <h2>告警推送（PushPlus）<span class="sub" id="ntMeta" style="font-weight:400;margin-left:8px"></span></h2>
+    <div id="alertList" class="dirlist" style="max-height:220px"></div>
+    <div class="row" style="margin-top:8px">
+      <button class="sm" id="btnGoPush">设置 / 测试推送</button>
+      <span class="sub">只推「警告」及以上等级；同类告警 30 分钟内不重复推送</span>
+    </div>
+  </div>
+
+  <div class="card c12">
     <h2>活动流（所有模块的实时动作）</h2>
     <div id="actList" class="dirlist" style="max-height:420px"></div>
   </div>
@@ -261,17 +270,25 @@ html[data-theme="light"] pre{background:#0f172a;color:#e2e8f0}
       <span class="sub" id="cronNow" style="display:block;margin-top:6px">-</span>
       <span class="sub" id="govLine" style="display:block;margin-top:4px"></span>
       <div style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px">
-        <div class="sub" style="margin-bottom:4px">上传策略（防 PCDN）</div>
-        <input id="upWin" placeholder="01:00-06:00" style="margin-bottom:6px">
+        <div class="sub" style="margin-bottom:4px">上传策略（防 PCDN，只约束<b>定时任务</b>）</div>
+        <label>允许上传的时间窗</label>
+        <input id="upWin" placeholder="01:00-06:00（留空=全天）" style="margin-bottom:6px">
         <div class="row" style="gap:6px;margin-bottom:6px">
-          <input id="upRate" placeholder="3M" style="flex:1">
-          <input id="upOn" type="number" min="0" placeholder="45" style="flex:1">
-          <input id="upOff" type="number" min="0" placeholder="15" style="flex:1">
+          <div style="flex:1"><label>限速（如 10M）</label><input id="upRate" placeholder="10M"></div>
+          <div style="flex:1"><label>传 N 分钟</label><input id="upOn" type="number" min="0" placeholder="45"></div>
+          <div style="flex:1"><label>歇 N 分钟</label><input id="upOff" type="number" min="0" placeholder="15"></div>
         </div>
-        <input id="upDaily" type="number" min="0" placeholder="40" style="margin-bottom:6px">
-        <input id="upReboot" placeholder="路由器重启时段，如 03:30-03:35（可空）" style="margin-bottom:6px">
-        <input id="upUplink" type="number" min="1" placeholder="家宽上行 Mbps（150）" style="margin-bottom:6px">
+        <label>每日上传上限（GB，0=不限）</label>
+        <input id="upDaily" type="number" min="0" placeholder="400" style="margin-bottom:6px">
+        <label>路由器重启时段（可空）</label>
+        <input id="upReboot" placeholder="06:50-07:10" style="margin-bottom:6px">
+        <label>家宽上行（Mbps，用于算占用比例）</label>
+        <input id="upUplink" type="number" min="1" placeholder="150" style="margin-bottom:8px">
         <button class="sm" id="btnGov">保存策略</button>
+        <div class="sub" style="margin-top:8px;line-height:1.8">
+          网页上点<b>「立即同步」是手动任务</b>：忽略时间窗、每日配额和占空比（只保留限速），
+          点了马上传，不会等到凌晨。定时任务仍按上面的策略执行，避免长期占满上行。
+        </div>
       </div>
     </div>
   </div>
@@ -441,6 +458,63 @@ html[data-theme="light"] pre{background:#0f172a;color:#e2e8f0}
   </div>
 
   <div class="card c12">
+    <h2>告警推送（PushPlus）</h2>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:26px">
+      <div>
+        <label>PushPlus Token</label>
+        <textarea id="ppToken" spellcheck="false" style="min-height:64px;font-size:12px"
+                  placeholder="在 pushplus.plus 登录后，从「一对一推送」页面复制 token 粘贴到这里"></textarea>
+        <div class="row" style="gap:8px;margin-top:8px">
+          <div style="flex:1">
+            <label>推送起点</label>
+            <select id="ppLevel">
+              <option value="warn">警告及以上（推荐）</option>
+              <option value="error">仅错误及以上</option>
+              <option value="critical">仅严重</option>
+              <option value="notice">提醒及以上（话多）</option>
+            </select>
+          </div>
+          <div style="flex:1">
+            <label>每天最多推送（条）</label>
+            <input id="ppDaily" type="number" min="1" value="30">
+          </div>
+        </div>
+        <div class="row" style="gap:8px;margin-top:8px">
+          <div style="flex:1">
+            <label>同类告警去重（分钟）</label>
+            <input id="ppDedupe" type="number" min="1" value="30">
+          </div>
+          <div style="flex:1;padding-top:22px">
+            <label style="display:flex;align-items:center;gap:6px;margin:0">
+              <input type="checkbox" id="ppEnabled" checked style="width:auto;margin:0"> 启用推送
+            </label>
+          </div>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <button class="pri" id="btnPushSave">保存告警设置</button>
+          <button id="btnPushTest">发送测试消息</button>
+          <span class="sub" id="ppHint"></span>
+        </div>
+      </div>
+      <div>
+        <div class="sub" style="margin-bottom:4px">怎么拿到 token（手机上操作 1 分钟）</div>
+        <div class="sub" style="line-height:1.95">
+          1. 手机微信搜索并关注公众号 <b>pushplus 推送加</b><br>
+          2. 打开 <a href="https://www.pushplus.plus/login.html" target="_blank" rel="noreferrer">pushplus.plus 登录页</a>，
+             用微信扫码登录（你已经实名，直接扫即可）<br>
+          3. 登录后进「一对一推送」，复制那串 <b>token</b><br>
+          4. 粘贴到左边框里 → 保存 → 点「发送测试消息」<br>
+          微信收到测试消息就说明打通了。之后所有异常会自动推给你，标题前带
+          <b>[警告] / [错误] / [严重]</b> 等级。
+        </div>
+        <div class="sub" style="margin-top:10px;color:var(--warn)">
+          推送只在 NAS 能连外网时发出；没有 token 或发送失败时，告警仍会记在「运行中心 → 告警推送」里，不会丢。
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card c12">
     <h2>账号与密码</h2>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:26px">
       <div>
@@ -557,6 +631,7 @@ function renderState(){
     $('upReboot').value=c.REBOOT_WINDOW||'';
     $('upUplink').value=c.UPLINK_MBPS||150;
     $('wu').value=(S.web&&S.web.user)||'admin';
+    fillPush(c);
     filled=true;
   }
   $('stateText').textContent=S.running?'同步中':'空闲';
@@ -737,6 +812,64 @@ function renderActivity(items){
 }
 function loadActivity(){
   fetch('api/activity?n=60').then(function(r){return r.json()}).then(function(j){ renderActivity(j.items); }).catch(function(){});
+}
+
+/* ---------- 告警（PushPlus） ---------- */
+var LVCN={debug:'调试',info:'信息',notice:'提醒',warn:'警告',error:'错误',critical:'严重'};
+var LVCLR={debug:'var(--txt-2)',info:'var(--txt-2)',notice:'var(--txt-2)',warn:'var(--warn)',error:'var(--err)',critical:'var(--err)'};
+function renderAlerts(items, st){
+  if(st){
+    var msg = st.token_set ? ('已配置 token · 起点 '+(LVCN[st.level]||st.level)+' · 今日已推 '+(st.today_pushed||0)+'/'+(st.daily_max||'-')+' 条')
+                           : '尚未配置 PushPlus token（配好后异常会自动推到微信）';
+    if(st.last){ msg += ' · 最近一次 '+st.last+(st.last_ok?' 成功':' 失败'+(st.last_error?('（'+st.last_error+'）'):'')); }
+    $('ntMeta').textContent = msg;
+    $('ntMeta').style.color = st.token_set ? (st.last_ok===false?'var(--err)':'var(--txt-2)') : 'var(--warn)';
+  }
+  if(!items||!items.length){
+    $('alertList').innerHTML='<div class="sub" style="padding:8px">最近没有告警。出现异常（上传失败、115 风控、窗口/配额停止、核对不一致等）会记录在这里，并按设置推送到微信。</div>';
+    return;
+  }
+  $('alertList').innerHTML=items.map(function(a){
+    var lv=a.lv||'warn';
+    var st2 = a.queued===true ? '已推送' : (a.pushed===true ? '已推送' : (a.why?('未推：'+a.why):'已记录'));
+    return '<div class="it"><span class="sub" style="flex:0 0 132px">'+(a.ts||'').slice(5,19)+'</span>'+
+      '<span class="nm" style="flex:0 0 62px;color:'+(LVCLR[lv]||'var(--txt-2)')+'">'+(LVCN[lv]||lv)+'</span>'+
+      '<span class="nm" style="flex:1">'+ (a.title||'') +
+      (a.detail?('<br><span class="sub">'+String(a.detail).replace(/</g,'&lt;')+'</span>'):'') + '</span>'+
+      '<span class="sub" style="flex:0 0 90px;text-align:right">'+st2+'</span></div>';
+  }).join('');
+}
+function loadAlerts(){
+  fetch('api/alerts?n=20').then(function(r){return r.json()}).then(function(j){
+    renderAlerts(j.items, S.notify);
+  }).catch(function(){});
+}
+function fillPush(c){
+  $('ppToken').value = c.PUSHPLUS_TOKEN||'';
+  $('ppLevel').value = c.PUSH_LEVEL||'warn';
+  $('ppDaily').value = c.PUSH_DAILY_MAX||30;
+  $('ppDedupe').value = c.PUSH_DEDUPE_MIN||30;
+  $('ppEnabled').checked = String(c.PUSH_ENABLED||'1')!=='0';
+}
+function savePush(){
+  var t=$('ppToken').value.trim();
+  if(t && !/^[A-Za-z0-9]{8,}$/.test(t)){ toast('token 看起来不对（应为字母数字串）','err'); return; }
+  var b={token:t, level:$('ppLevel').value, daily_max:$('ppDaily').value||30,
+         dedupe_min:$('ppDedupe').value||30, enabled:$('ppEnabled').checked?'1':'0'};
+  post('api/notify/save', b).then(function(j){
+    toast(j.msg, j.ok?'ok':'err');
+    $('ppHint').textContent = j.ok?'已保存':'保存失败';
+    if(j.ok){ filled=false; refresh(); }
+  }).catch(function(){ toast('保存失败','err'); });
+}
+function testPush(){
+  var b=$('btnPushTest'); b.disabled=true; b.textContent='发送中…';
+  post('api/notify/test',{}).then(function(j){
+    toast(j.msg, j.ok?'ok':'err');
+    $('ppHint').textContent = j.msg;
+    b.disabled=false; b.textContent='发送测试消息';
+    setTimeout(loadAlerts, 1500);
+  }).catch(function(){ b.disabled=false; b.textContent='发送测试消息'; toast('发送失败','err'); });
 }
 function renderHealth(h){
   if(!h || !h.items){ return; }
@@ -1043,9 +1176,16 @@ $('btnImgResume').onclick=function(){
 $('btnHealth').onclick=loadHealth;
 loadHealth();
 setInterval(loadHealth, 60000);
-loadSelfCheck(); loadActivity();
+loadSelfCheck(); loadActivity(); loadAlerts();
 setInterval(loadSelfCheck, 30000);
 setInterval(loadActivity, 5000);
+setInterval(loadAlerts, 15000);
+if($('btnPushSave')) $('btnPushSave').onclick=savePush;
+if($('btnPushTest')) $('btnPushTest').onclick=testPush;
+if($('btnGoPush')) $('btnGoPush').onclick=function(){
+  if(window.__showPage) window.__showPage('settings');
+  setTimeout(function(){ var el=$('ppToken'); if(el) el.scrollIntoView({block:'center'}); }, 60);
+};
 $('btnScRun').onclick=function(){
   var b=this; b.disabled=true; b.textContent='检测中…';
   post('api/selfcheck/run',{}).then(function(j){

@@ -37,10 +37,10 @@ def add(cid, name, level, detail, fix=None):
         fixes.append({"id": cid, "action": str(fix)[:200]})
 
 
-def emit(act, msg, lv="info"):
+def emit(act, msg, lv="info", notify=True, key=None, dedupe_min=None):
     try:
         import activity
-        activity.emit("selfcheck", act, msg, lv)
+        activity.emit("selfcheck", act, msg, lv, notify=notify, key=key, dedupe_min=dedupe_min)
     except Exception:
         pass
 
@@ -395,6 +395,11 @@ def c14():
 
 def main():
     t0 = time.time()
+    # 上一轮各检查项的等级：只有「刚变坏」的那一项才推送，避免同一个提醒每 15 分钟刷手机
+    try:
+        prev = {c.get("id"): c.get("level") for c in (read_json(STATE, {}) or {}).get("checks", [])}
+    except Exception:
+        prev = {}
     for fn in (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14):
         try:
             fn()
@@ -419,9 +424,17 @@ def main():
             open(HIST, "w", encoding="utf-8").writelines(lines)
     except Exception:
         pass
+    # 新出现的异常/提醒单独推送（同项 6 小时内只推一次）；总览只进活动流不打扰
+    for c in checks:
+        if c["level"] in ("warn", "fail") and prev.get(c.get("id")) != c["level"]:
+            emit(c.get("id") or "?",
+                 "自检发现：%s — %s%s" % (c["name"], c["detail"],
+                                          "" if c["level"] == "fail" else "（建议留意）"),
+                 "err" if c["level"] == "fail" else "warn",
+                 key="selfcheck|" + str(c.get("id")), dedupe_min=360)
     emit("selfcheck", "自检完成：%d 项，异常 %d、提醒 %d、自愈 %d" % (
         len(checks), len(bad), len(warn), len(fixes)),
-         "warn" if (bad or warn) else "info")
+         "warn" if (bad or warn) else "info", notify=False)
     print(json.dumps({"ok": data["ok"], "fail": data["fail"], "warn": data["warn"],
                       "fixes": fixes}, ensure_ascii=False))
     return 0

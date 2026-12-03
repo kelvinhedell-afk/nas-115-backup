@@ -8,7 +8,12 @@ PATH = os.path.join(ROOT, "state", "activity.jsonl")
 MAX_LINES = 4000
 
 
-def emit(source, action, detail="", level="info", extra=None):
+def emit(source, action, detail="", level="info", extra=None,
+         notify=True, key=None, dedupe_min=None):
+    """写活动流；warn/err 级别会自动转成 PushPlus 告警（同一 key 在窗口内只推一次）。
+
+    notify=False 用于纯界面刷新类的记录，不打扰用户。
+    """
     rec = {"ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
            "t": time.time(), "src": source, "act": action,
            "msg": str(detail)[:300], "lv": level}
@@ -21,6 +26,15 @@ def emit(source, action, detail="", level="info", extra=None):
         _trim()
     except Exception:
         pass
+    lv = str(level or "info").lower()
+    if notify and lv in ("warn", "warning", "err", "error", "critical"):
+        try:
+            import notifier
+            real = {"warning": "warn", "err": "error"}.get(lv, lv)
+            notifier.alert(real, action, detail, key=key or ("%s|%s" % (source, action)),
+                           source=source, extra=extra, dedupe_min=dedupe_min)
+        except Exception:
+            pass
 
 
 def _trim():

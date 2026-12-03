@@ -32,6 +32,10 @@ class Governor:
         self.path = state_path
         self.st = self._load()
         self.last_reason = ""
+        # 手动触发（WebUI 点「立即同步」）：本次忽略时间窗/每日配额/占空比，
+        # 只保留限速，避免用户点了没反应、还得等到凌晨。
+        self.manual = str(os.environ.get("NAS2115_MANUAL", "")).strip() not in ("", "0", "false")
+        self._manual_noted = False
 
     # ---------- 持久状态 ----------
     def _load(self):
@@ -114,13 +118,29 @@ class Governor:
         d = datetime.date.today()
         return datetime.datetime.combine(d, datetime.time(h, m)).timestamp()
 
+    def next_window_text(self):
+        """给人看的「下一次什么时候能传」。"""
+        if not self.window or "-" not in self.window:
+            return "当前不限时间窗（全天可传）"
+        a, b = self.window.split("-", 1)
+        if self.in_window():
+            return "当前在窗口内（%s 结束）" % b
+        h, m = [int(x) for x in a.split(":")]
+        now = datetime.datetime.now()
+        t = datetime.datetime.combine(now.date(), datetime.time(h, m))
+        if t <= now:
+            t += datetime.timedelta(days=1)
+        mins = int((t - now).total_seconds() // 60)
+        return "下一个窗口 %s 开始（约 %d 小时 %d 分后）" % (a, mins // 60, mins % 60)
+
     def budget_left(self):
         return max(0, self.daily - self.st.get("bytes", 0)) if self.daily else 1 << 62
 
     def status(self):
         return {"window": self.window, "rate": self.rate, "bytes_today": self.st.get("bytes", 0),
                 "daily_max": self.daily, "in_window": self.in_window(),
-                "on_phase": bool(self.st.get("on", True))}
+                "on_phase": bool(self.st.get("on", True)), "manual": self.manual,
+                "next_window": self.next_window_text()}
 
     # ---------- 闸门 ----------
     def wait_or_stop(self, log=print):
@@ -131,13 +151,20 @@ class Governor:
             log("路由器重启时段（%s），暂停上传 %d 秒" % (self.reboot, int(wait)))
             time.sleep(min(wait, 1800))
             self.wait_online(900, log)
+        if self.manual:
+            if not self._manual_noted:
+                self._manual_noted = True
+                log("手动同步：本次忽略上传时间窗、每日配额与占空比（限速 %s B/s 仍生效）"
+                    % (self.rate or "不限"))
+            return True
         if not self.in_window():
             self.last_reason = "window"
-            log("不在上传时间窗（%s）内，本轮停止，等下一个窗口" % (self.window or "全天"))
+            log("不在上传时间窗（%s）内，本轮停止；%s" % (self.window or "全天", self.next_window_text()))
             return False
         if self.budget_left() <= 0:
             self.last_reason = "quota"
-            log("已达每日上传配额 %.0f GB，本轮停止" % (self.daily / 1024 ** 3))
+            log("已达每日上传配额 %.0f GB（今日已传 %.1f GB），本轮停止，明天 00:00 重新计算"
+                % (self.daily / 1024 ** 3, self.st.get("bytes", 0) / 1024 ** 3))
             return False
         if self.on and self.off:
             now = time.time()

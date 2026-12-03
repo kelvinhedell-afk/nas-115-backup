@@ -9,6 +9,7 @@ import doh
 doh.install()
 from p115client import P115Client
 from governor import Governor
+import logkit
 
 CONF = os.path.join(ROOT, "config.env")
 CK = os.path.join(ROOT, "state", "115_cookies.json")
@@ -43,14 +44,8 @@ def target_parts(tr):
 
 
 def log(msg):
-    line = "[%s] %s" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
-    print(line, flush=True)
-    try:
-        os.makedirs(LOGS, exist_ok=True)
-        with open(os.path.join(LOGS, "sync-%s.log" % datetime.date.today().strftime("%Y%m%d")), "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-    except Exception:
-        pass
+    """统一分级日志：形如 [2026-12-03 20:16:25] [警告] ..."""
+    logkit.write(logkit.daily(LOGS), msg, echo=True)
 
 
 RUN_STATUS = os.path.join(ROOT, "state", "run_status.json")
@@ -461,8 +456,24 @@ def main():
                 if not gov.wait_or_stop(log):
                     s.stat.update({"running": False})
                     s.save()
-                    log("本轮因上传窗口/配额停止，剩余留待下一次")
-                    set_run_status(getattr(gov, "last_reason", "") or "deferred", 4, s.stat)
+                    reason = getattr(gov, "last_reason", "") or "deferred"
+                    left_f = max(0, (s.stat.get("files_total") or 0) - (s.stat.get("files_done") or 0))
+                    left_b = max(0, (s.stat.get("bytes_total") or 0) - (s.stat.get("bytes_done") or 0))
+                    if reason == "window":
+                        why = "不在上传时间窗（%s）内" % (gov.window or "全天")
+                        when = gov.next_window_text()
+                    elif reason == "quota":
+                        why = "已达今日上传配额 %.0f GB" % ((gov.daily or 0) / 1024 ** 3)
+                        when = "明天 00:00 配额重置后可继续"
+                    else:
+                        why = "上传节流条件不满足"
+                        when = gov.next_window_text()
+                    tail = "还剩 %d 个文件 / %.1f GB 待传；%s" % (left_f, left_b / 1024 ** 3, when)
+                    log("[WARN] 本轮停止：%s，%s" % (why, tail))
+                    set_run_status(reason, 4, s.stat)
+                    activity.emit("sync", "本轮自动停止", "%s，%s" % (why, tail), "warn",
+                                  {"reason": reason, "files_left": left_f,
+                                   "gb_left": round(left_b / 1024 ** 3, 2), "next": when})
                     raise SystemExit(4)
                 relname = "/".join(sub + [fname]) if sub else fname
                 s.stat["current"] = {"name": relname, "size": size, "started": time.time(),
