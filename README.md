@@ -56,7 +56,7 @@ cron */15   selfcheck.py    ──► 18 项自检 + 自愈 + 写活动流
 
 不想碰命令行就用这个：安装包自带 Python 3.12 与全部依赖，装完点桌面图标即用。
 
-1. 到 [Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载 `nas2-115-1.2.1.fpk`
+1. 到 [Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载 `nas2-115-1.2.2.fpk`
 2. 飞牛桌面 → **应用中心** → 右上角「**手动安装**」→ 选择这个 .fpk → 安装
 3. 装完桌面出现「**115 自动备份**」图标，点进去用 `admin` 登录
 4. **初始密码**：安装日志里会打印；也可以在 SSH 里看

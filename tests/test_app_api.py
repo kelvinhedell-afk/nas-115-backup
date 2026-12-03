@@ -226,5 +226,35 @@ class ApiCase(unittest.TestCase):
         self.assertTrue(j["dirs"])
 
 
+
+class ProcDetectCase(unittest.TestCase):
+    """进程检测必须按 argv 里的脚本文件名精确匹配。
+
+    曾经的实现是「命令行字符串里包含 compare.py 就算在跑」：只要有个 grep、vim、
+    tail 或者别的脚本的命令行里出现同名字样，界面就会一直回「核对已经在进行中」，
+    而实际什么都没跑（按钮点了没反应）。这里把两个方向都钉住。
+    """
+
+    def _spawn(self, argv):
+        import subprocess, time
+        p = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(p.kill)
+        time.sleep(0.5)
+        return p
+
+    def test_command_line_mention_is_not_running(self):
+        self._spawn(["bash", "-c", "grep compare.py /dev/null; sleep 6"])
+        self.assertFalse(webapp.comparing(),
+                         "命令行里只是出现了 compare.py 字样，不能判成核对在跑")
+
+    def test_real_script_is_detected(self):
+        d = tempfile.mkdtemp(prefix="nas2115-proc-")
+        stub = os.path.join(d, "compare.py")
+        with open(stub, "w", encoding="utf-8") as f:
+            f.write("import time\ntime.sleep(6)\n")
+        self._spawn([sys.executable, stub])
+        self.assertTrue(webapp.comparing(), "真跑起来的 compare.py 必须被识别")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

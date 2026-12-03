@@ -66,9 +66,9 @@ const cases = [
                done: false,
                sources: [{ src: "/vol1/1000/Photos", local_files: 10,
                            counts: { match: 0, missing: 0, differ: 0 }, new_files: [] }] },
-    expect: { files: ["没有待上传文件"] },
-    defect: true,
-    note: "界面仍不看 done 字段：跑到一半的空结果会被渲染成绿字（遗留缺陷）",
+    expect: { meta: ["未跑完"] },
+    expectNot: { files: ["完全一致", "没有待上传文件"] },
+    defect: false,
   },
   {
     name: "风控导致核对没跑（blocked=true, sources=[]）：不能报绿",
@@ -101,9 +101,9 @@ const cases = [
                sources: [{ src: "/vol1/1000/Photos", local_files: 600,
                            counts: { match: 0, missing: 600, differ: 0 },
                            new_files: Array.from({ length: 500 }, (_, i) => ({ path: "f" + i, size: 1 })) }] },
-    expect: { files: ["共 500 个"] },
-    defect: true,
-    note: "界面用明细长度当总数，把 600 说成 500",
+    expect: { files: ["共 600 个"] },
+    expectNot: { files: ["共 500 个"] },
+    defect: false,
   },
 ];
 

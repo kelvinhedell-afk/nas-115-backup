@@ -102,19 +102,43 @@ def write_cfg(cfg):
     os.chmod(CONF, 0o600)
 
 
-def syncing():
-    pids = []
+def _iter_procs():
+    """遍历 /proc，产出 (pid, argv)。读不到命令行的进程（权限/已退出）跳过。"""
     for d in os.listdir("/proc"):
         if not d.isdigit() or d == str(os.getpid()):
             continue
         try:
             with open("/proc/" + d + "/cmdline", "rb") as f:
-                cmd = f.read().decode("utf-8", "replace")
+                argv = [x.decode("utf-8", "replace") for x in f.read().split(b"\0") if x]
         except Exception:
             continue
-        if "sync-to-115.sh" in cmd or "sync_direct.py" in cmd:
-            pids.append(int(d))
-    return pids
+        if argv:
+            yield int(d), argv
+
+
+def procs_running(*names):
+    """按命令行里的脚本文件名**精确匹配**，返回 pid 列表。
+
+    不能拿「命令行字符串里包含 compare.py」来判断：只要有个 grep、tail、vim 或
+    别的脚本的命令行里出现了同名字样，就会误判成「正在运行」，按钮会一直回
+    「已经在进行中」，而实际什么都没跑。
+    """
+    want = set(names)
+    out = []
+    for pid, argv in _iter_procs():
+        for a in argv[1:]:
+            if os.path.basename(a) in want:
+                out.append(pid)
+                break
+    return out
+
+
+def proc_running(name):
+    return bool(procs_running(name))
+
+
+def syncing():
+    return procs_running("sync-to-115.sh", "sync_direct.py")
 
 
 def _spawn(args, out):
@@ -514,17 +538,7 @@ def blocked_left():
 
 
 def qr_running():
-    for d in os.listdir("/proc"):
-        if not d.isdigit() or d == str(os.getpid()):
-            continue
-        try:
-            with open("/proc/" + d + "/cmdline", "rb") as f:
-                cmd = f.read().decode("utf-8", "replace")
-        except Exception:
-            continue
-        if "login_qr_web.py" in cmd:
-            return True
-    return False
+    return proc_running("login_qr_web.py")
 
 
 def start_qr():
@@ -574,17 +588,7 @@ def cookie_watch():
 
 
 def comparing():
-    for d in os.listdir("/proc"):
-        if not d.isdigit() or d == str(os.getpid()):
-            continue
-        try:
-            with open("/proc/" + d + "/cmdline", "rb") as f:
-                cmd = f.read().decode("utf-8", "replace")
-        except Exception:
-            continue
-        if "compare.py" in cmd:
-            return True
-    return False
+    return proc_running("compare.py")
 
 
 def start_compare():
@@ -1077,20 +1081,7 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(1.0)
                 return self._send(200, {"ok": True, "msg": "回读校验已启动（约 10 秒）"})
             if pth == "/api/system_backup":
-                running = False
-                for d in os.listdir("/proc"):
-                    if not d.isdigit():
-                        continue
-                    try:
-                        with open("/proc/" + d + "/cmdline", "rb") as f:
-                            argv = [x.decode("utf-8", "replace") for x in f.read().split(b"\0") if x]
-                    except Exception:
-                        continue
-                    if argv and "python" in os.path.basename(argv[0]) and \
-                            any(os.path.basename(a) == "backup_system.py" for a in argv[1:]):
-                        running = True
-                        break
-                if running:
+                if proc_running("backup_system.py"):
                     return self._send(200, {"ok": False, "msg": "系统备份已在运行"})
                 out = open(os.path.join(LOGS, "system-runner.out"), "ab")
                 subprocess.Popen([VENV_PY, os.path.join(ROOT, "backup_system.py")],
@@ -1106,20 +1097,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True, "msg": "已清除风控冷却，可以重新同步/核对了"})
             if pth == "/api/qr/stop":
                 killed = 0
-                for d in os.listdir("/proc"):
-                    if not d.isdigit() or d == str(os.getpid()):
-                        continue
+                for pid in procs_running("login_qr_web.py"):
                     try:
-                        with open("/proc/" + d + "/cmdline", "rb") as f:
-                            cmd = f.read().decode("utf-8", "replace")
+                        os.kill(pid, signal.SIGKILL)
+                        killed += 1
                     except Exception:
-                        continue
-                    if "login_qr_web.py" in cmd:
-                        try:
-                            os.kill(int(d), signal.SIGKILL)
-                            killed += 1
-                        except Exception:
-                            pass
+                        pass
                 if killed:
                     try:
                         with open(QRST, "w", encoding="utf-8") as f:
@@ -1154,20 +1137,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": ok, "msg": msg})
             if pth == "/api/compare/stop":
                 killed = 0
-                for d in os.listdir("/proc"):
-                    if not d.isdigit() or d == str(os.getpid()):
-                        continue
+                for pid in procs_running("compare.py"):
                     try:
-                        with open("/proc/" + d + "/cmdline", "rb") as f:
-                            cmd = f.read().decode("utf-8", "replace")
+                        os.kill(pid, signal.SIGKILL)
+                        killed += 1
                     except Exception:
-                        continue
-                    if "compare.py" in cmd:
-                        try:
-                            os.kill(int(d), signal.SIGKILL)
-                            killed += 1
-                        except Exception:
-                            pass
+                        pass
                 try:
                     os.remove(os.path.join(ROOT, "state", "compare.json"))
                 except Exception:

@@ -65,6 +65,10 @@ def age_hours(ts):
 
 
 def proc_alive(needle):
+    """按 argv 里的脚本文件名精确匹配，返回 pid（0=没在跑）。
+
+    不能用「命令行包含 needle」判断：grep/vim/编辑器命令行里出现同名就会误判。
+    """
     for d in os.listdir("/proc"):
         if not d.isdigit():
             continue
@@ -73,7 +77,7 @@ def proc_alive(needle):
                 argv = [x.decode("utf-8", "replace") for x in f.read().split(b"\0") if x]
         except Exception:
             continue
-        if argv and any(needle in a for a in argv):
+        if argv and any(os.path.basename(a) == needle for a in argv[1:]):
             return int(d)
     return 0
 
