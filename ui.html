@@ -493,6 +493,7 @@ html[data-theme="light"] pre{background:#0f172a;color:#e2e8f0}
         <div class="row" style="margin-top:12px">
           <button class="pri" id="btnPushSave">保存告警设置</button>
           <button id="btnPushTest">发送测试消息</button>
+          <button class="sm" id="btnPushClear" title="清除已保存的 token">清除 token</button>
           <span class="sub" id="ppHint"></span>
         </div>
       </div>
@@ -821,6 +822,7 @@ function renderAlerts(items, st){
   if(st){
     var msg = st.token_set ? ('已配置 token · 起点 '+(LVCN[st.level]||st.level)+' · 今日已推 '+(st.today_pushed||0)+'/'+(st.daily_max||'-')+' 条')
                            : '尚未配置 PushPlus token（配好后异常会自动推到微信）';
+    if(st.token_set && st.enabled===false){ msg += ' · 开关已关闭（不推送）'; }
     if(st.last){ msg += ' · 最近一次 '+st.last+(st.last_ok?' 成功':' 失败'+(st.last_error?('（'+st.last_error+'）'):'')); }
     $('ntMeta').textContent = msg;
     $('ntMeta').style.color = st.token_set ? (st.last_ok===false?'var(--err)':'var(--txt-2)') : 'var(--warn)';
@@ -862,9 +864,18 @@ function savePush(){
     if(j.ok){ filled=false; refresh(); }
   }).catch(function(){ toast('保存失败','err'); });
 }
+function clearPush(){
+  if(!confirm('清除已保存的 PushPlus token？清掉后告警不会推送，直到重新填写。')) return;
+  post('api/notify/save',{token:'',clear_token:true}).then(function(j){
+    toast(j.msg, j.ok?'ok':'err');
+    $('ppHint').textContent=j.ok?'token 已清除':(j.msg||'清除失败');
+    if(j.ok){ filled=false; refresh(); }
+  }).catch(function(){ toast('清除失败','err'); });
+}
 function testPush(){
   var b=$('btnPushTest'); b.disabled=true; b.textContent='发送中…';
-  post('api/notify/test',{}).then(function(j){
+  // 把页面上当前的 token / 等级一起带上：刚粘贴还没保存也能直接测通
+  post('api/notify/test',{token:$('ppToken').value.trim(), level:$('ppLevel').value}).then(function(j){
     toast(j.msg, j.ok?'ok':'err');
     $('ppHint').textContent = j.msg;
     b.disabled=false; b.textContent='发送测试消息';
@@ -1181,6 +1192,7 @@ setInterval(loadSelfCheck, 30000);
 setInterval(loadActivity, 5000);
 setInterval(loadAlerts, 15000);
 if($('btnPushSave')) $('btnPushSave').onclick=savePush;
+if($('btnPushClear')) $('btnPushClear').onclick=clearPush;
 if($('btnPushTest')) $('btnPushTest').onclick=testPush;
 if($('btnGoPush')) $('btnGoPush').onclick=function(){
   if(window.__showPage) window.__showPage('settings');

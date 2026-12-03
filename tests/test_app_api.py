@@ -133,6 +133,38 @@ class ApiCase(unittest.TestCase):
         st, st2 = self.req("GET", "/api/state", headers=self.auth())
         self.assertIn("/vol1/1000/电脑备份", st2["cfg"]["SOURCE_DIRS"])
 
+    def test_notify_settings_roundtrip_through_state(self):
+        """PUSH_* 必须能从 /api/state 读回来：否则设置页永远显示空白 token，
+        点一次「保存」就把已存的 token 抹成空串（2026-12-03 实测踩到）。"""
+        st, j = self.req("POST", "/api/notify/save",
+                         {"token": "2fb7d8614c574a079d4f527659410ad2", "level": "error",
+                          "daily_max": "10", "dedupe_min": "5", "enabled": "1"},
+                         headers=self.auth())
+        self.assertEqual(st, 200, j)
+        st, state = self.req("GET", "/api/state", headers=self.auth())
+        cfg = state["cfg"]
+        self.assertEqual(cfg["PUSHPLUS_TOKEN"], "2fb7d8614c574a079d4f527659410ad2")
+        self.assertEqual(cfg["PUSH_LEVEL"], "error")
+        self.assertEqual(cfg["PUSH_ENABLED"], "1")
+
+    def test_notify_save_empty_token_keeps_existing(self):
+        """页面上 token 留空（或误清）时保存其它字段，不得把已存 token 抹掉。"""
+        self.req("POST", "/api/notify/save", {"token": "keep-me"}, headers=self.auth())
+        st, j = self.req("POST", "/api/notify/save",
+                         {"token": "", "enabled": "1", "level": "warn"}, headers=self.auth())
+        self.assertEqual(st, 200, j)
+        self.assertIn("token", j["msg"])
+        st, state = self.req("GET", "/api/state", headers=self.auth())
+        self.assertEqual(state["cfg"]["PUSHPLUS_TOKEN"], "keep-me")
+
+    def test_notify_save_clear_token_needs_explicit_flag(self):
+        self.req("POST", "/api/notify/save", {"token": "old-token"}, headers=self.auth())
+        st, j = self.req("POST", "/api/notify/save",
+                         {"token": "", "clear_token": True}, headers=self.auth())
+        self.assertEqual(st, 200, j)
+        st, state = self.req("GET", "/api/state", headers=self.auth())
+        self.assertEqual(state["cfg"]["PUSHPLUS_TOKEN"], "")
+
     # ---------- 状态与冷却 ----------
     def test_state_reports_cooldown_remaining(self):
         with open(webapp.BLOCKF, "w", encoding="utf-8") as f:

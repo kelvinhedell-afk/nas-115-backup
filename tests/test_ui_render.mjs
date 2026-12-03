@@ -223,6 +223,19 @@ const alertCases = [
     expect: { meta: ["尚未配置 PushPlus token"], list: ["最近没有告警"] },
   },
   {
+    name: "token 已填但开关关着：卡片要直说「开关已关闭」，否则人以为没配好",
+    items: [],
+    st: { token_set: true, enabled: false, level: "warn", daily_max: 30, today_pushed: 0 },
+    expect: { meta: ["已配置 token", "开关已关闭"] },
+  },
+  {
+    name: "token 已填且开关开着：不出现「开关已关闭」的误导提示",
+    items: [],
+    st: { token_set: true, enabled: true, level: "warn", daily_max: 30, today_pushed: 0 },
+    expect: { meta: ["已配置 token"] },
+    expectNot: { meta: ["开关已关闭"] },
+  },
+  {
     name: "有告警：等级中文 + 标题 + 明细 + 推送状态都要出现",
     items: [
       { ts: "2026-12-03 20:16:25", lv: "warn", title: "本轮自动停止",

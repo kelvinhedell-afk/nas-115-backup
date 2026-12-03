@@ -151,14 +151,19 @@ def _esc(s):
     return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
 
 
-def push(level, title, detail="", extra=None):
-    """真正发一条 PushPlus；返回 (ok, msg)。"""
+def push(level, title, detail="", extra=None, token=None, ignore_enabled=False):
+    """真正发一条 PushPlus；返回 (ok, msg)。
+
+    token：临时指定 token（页面「发送测试」用，可以不先保存）；
+    ignore_enabled：测试通道时忽略「启用推送」开关——开关关着也该能验证 token 是否可用。
+    """
     s = settings()
-    if not s["token"]:
-        return False, "未配置 PushPlus token"
-    if not s["enabled"]:
-        return False, "推送已关闭"
-    body = json.dumps({"token": s["token"],
+    tok = (token or s["token"] or "").strip()
+    if not tok:
+        return False, "未配置 PushPlus token（先到 pushplus.plus 复制 token 填进来）"
+    if not s["enabled"] and not ignore_enabled:
+        return False, "推送开关是关闭状态（设置页勾选「启用推送」并保存后才会推）"
+    body = json.dumps({"token": tok,
                        "title": "[%s] %s" % (CN.get(level, level), title),
                        "content": _html(level, title, detail, extra),
                        "template": "html"}, ensure_ascii=False).encode("utf-8")
@@ -271,11 +276,20 @@ def alert(level, title, detail="", key=None, source="", extra=None, dedupe_min=N
         return {"ok": False, "error": str(e)}
 
 
-def selftest():
-    """页面「发送测试」：无视阈值与去重，直接推一条。"""
+def selftest(token=None, level=None):
+    """页面「发送测试」：无视阈值、去重与启用开关，直接推一条。
+
+    token 可传页面里刚粘贴、尚未保存的值；level 目前只用于将来按等级试推，留参备用。
+    """
     s = settings()
-    if not s["token"]:
-        return {"ok": False, "msg": "还没填 PushPlus token"}
-    ok, msg = push("notice", "这是一条测试消息", "如果你在微信里看到这条，说明告警通道已经打通。", {"来源": "WebUI 手动测试"})
+    tok = (token or s["token"] or "").strip()
+    if not tok:
+        return {"ok": False, "msg": "还没填 PushPlus token（先到 pushplus.plus 复制 token 填进来）"}
+    ok, msg = push("notice", "这是一条测试消息",
+                   "如果你在微信里看到这条，说明告警通道已经打通。", {"来源": "WebUI 手动测试"},
+                   token=tok, ignore_enabled=True)
     _mark_result(ok, "" if ok else msg)
-    return {"ok": ok, "msg": "已发送，请查看微信" if ok else "发送失败：" + msg}
+    if not ok:
+        return {"ok": False, "msg": "发送失败：" + msg}
+    note = "" if s["enabled"] else "（注意：推送开关当前是关闭的，正式告警仍不会推——勾选「启用推送」并保存后才生效）"
+    return {"ok": True, "msg": "已发送，请查看微信" + note}

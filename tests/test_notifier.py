@@ -44,8 +44,8 @@ class NotifierCase(unittest.TestCase):
         self.ok = True
         self.fail_msg = "boom"
 
-        def fake_push(level, title, detail="", extra=None):
-            self.sent.append({"lv": level, "title": title, "detail": detail})
+        def fake_push(level, title, detail="", extra=None, **kw):
+            self.sent.append({"lv": level, "title": title, "detail": detail, "kw": kw})
             return (True, "ok") if self.ok else (False, self.fail_msg)
 
         nt.push = fake_push
@@ -150,6 +150,29 @@ class NotifierCase(unittest.TestCase):
         self.assertEqual(len(self.sent), 0)
         self.assertFalse(e["queued"])
         self.assertIn("关闭", e["why"])
+
+    # ---------- 关掉开关也要能测通道（2026-12-03 用户实测踩到）----------
+    def test_selftest_still_sends_when_switch_off(self):
+        """「发送测试」是验证 token 能否送达，不该被启用开关拦住；
+        开关关着只该在结果里提示，不该直接报「推送已关闭」让人无从下手。"""
+        os.environ["PUSH_ENABLED"] = "0"
+        j = nt.selftest(token="tok")
+        self.assertTrue(j["ok"], j)
+        self.assertEqual(len(self.sent), 1, "开关关着也要发出去，否则没法验证 token")
+        self.assertIn("开关", j["msg"])
+
+    def test_selftest_accepts_unsaved_token(self):
+        j = nt.selftest(token="fresh-from-page")
+        self.assertTrue(j["ok"], j)
+        self.assertEqual(self.sent[0]["kw"].get("token"), "fresh-from-page")
+
+    def test_push_disabled_message_is_actionable(self):
+        """关掉开关时错误信息要告诉人下一步点什么，不能只说「推送已关闭」。"""
+        os.environ["PUSH_ENABLED"] = "0"
+        real_push = self._saved["push"]
+        ok, msg = real_push("warn", "x")
+        self.assertFalse(ok)
+        self.assertIn("启用推送", msg)
 
     # ---------- activity 是总入口 ----------
     def test_activity_warn_reaches_notifier(self):

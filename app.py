@@ -55,7 +55,8 @@ def read_cfg():
     code = ('. "$1" >/dev/null 2>&1 || true; '
             'printf "%s\\x1f" "$TARGET_ROOT" "$CD2_URL" "$CD2_USER" "$CD2_PASS" '
             '"$DELETE_EXTRA" "$TRANSFERS" "$CHECKERS" "$BWLIMIT" "$SOURCE_DIRS" "$EXCLUDES" "$COMPARE_AFTER" '
-            '"$UPLOAD_WINDOW" "$UPLOAD_RATE" "$DUTY_ON" "$DUTY_OFF" "$DAILY_MAX_GB" "$REBOOT_WINDOW" "$UPLINK_MBPS"')
+            '"$UPLOAD_WINDOW" "$UPLOAD_RATE" "$DUTY_ON" "$DUTY_OFF" "$DAILY_MAX_GB" "$REBOOT_WINDOW" "$UPLINK_MBPS" '
+            '"$PUSHPLUS_TOKEN" "$PUSH_LEVEL" "$PUSH_DAILY_MAX" "$PUSH_DEDUPE_MIN" "$PUSH_ENABLED"')
     parts = []
     try:
         p = subprocess.run(["/bin/bash", "-c", code, "cfg", CONF], capture_output=True, timeout=10)
@@ -65,7 +66,8 @@ def read_cfg():
     keys = ["TARGET_ROOT", "CD2_URL", "CD2_USER", "CD2_PASS", "DELETE_EXTRA",
             "TRANSFERS", "CHECKERS", "BWLIMIT", "SOURCE_DIRS", "EXCLUDES", "COMPARE_AFTER",
             "UPLOAD_WINDOW", "UPLOAD_RATE", "DUTY_ON", "DUTY_OFF", "DAILY_MAX_GB", "REBOOT_WINDOW",
-            "UPLINK_MBPS"]
+            "UPLINK_MBPS", "PUSHPLUS_TOKEN", "PUSH_LEVEL", "PUSH_DAILY_MAX", "PUSH_DEDUPE_MIN",
+            "PUSH_ENABLED"]
     cfg = dict(DEFAULTS)
     for k, v in zip(keys, parts):
         if v.strip() != "":
@@ -1077,7 +1079,10 @@ class Handler(BaseHTTPRequestHandler):
             if pth == "/api/notify/test":
                 if not notifier:
                     return self._send(200, {"ok": False, "msg": "推送模块缺失"})
-                return self._send(200, notifier.selftest())
+                # 允许页面把「刚粘贴但还没保存」的 token 带过来直接测，避免"先保存才能测"的绕路
+                tok = str(data.get("token") or "").strip()
+                lv = str(data.get("level") or "").strip().lower()
+                return self._send(200, notifier.selftest(token=tok or None, level=lv or None))
             if pth == "/api/notify/save":
                 cur = read_cfg()
                 m = {"token": "PUSHPLUS_TOKEN", "level": "PUSH_LEVEL",
@@ -1085,13 +1090,22 @@ class Handler(BaseHTTPRequestHandler):
                      "enabled": "PUSH_ENABLED"}
                 changed = 0
                 for src, dst in m.items():
-                    if src in data:
-                        cur[dst] = str(data[src])
-                        changed += 1
+                    if src not in data:
+                        continue
+                    val = str(data[src]).strip()
+                    # 空 token 默认表示「保持不变」：页面上 token 会被读到、不会无故空白，
+                    # 保存其它字段时不该顺手把已存的 token 抹掉。要清除必须显式 clear_token。
+                    if dst == "PUSHPLUS_TOKEN" and not val and not data.get("clear_token"):
+                        if (cur.get("PUSHPLUS_TOKEN") or "").strip():
+                            continue
+                    cur[dst] = val
+                    changed += 1
                 if not changed:
                     return self._send(400, {"ok": False, "msg": "没有可保存的字段"})
                 write_cfg(cur)
-                return self._send(200, {"ok": True, "msg": "告警设置已保存"})
+                kept = "（token 保持不变）" if ("token" in data and not str(data.get("token") or "").strip()
+                                            and not data.get("clear_token")) else ""
+                return self._send(200, {"ok": True, "msg": "告警设置已保存" + kept})
             if pth == "/api/stop":
                 return self._send(200, dict(zip(("ok", "msg"), stop_sync())))
             if pth == "/api/compare/repair":
