@@ -9,6 +9,35 @@
 
 ---
 
+## 一键安装（约 3 分钟）
+
+**方式 1 · 飞牛安装包（不碰命令行）**
+[Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载最新 «BT»nas2-115-*.fpk«BT»
+→ 飞牛桌面 → 应用中心 → 右上角「手动安装」→ 选它。包内自带 Python 与依赖，不联网。
+
+**方式 2 · 一条命令（源码部署，任意 Debian 系）**
+«F»bash
+git clone https://github.com/kelvinhedell-afk/nas-115-backup.git
+cd nas-115-backup
+sudo bash bootstrap.sh      # 装依赖 → 建服务 → 写定时 → 健康检查 → 打印地址和密码
+«F»
+重复执行同一条命令就是**升级**（幂等，不覆盖你已有配置）。
+只想先看看这台机器行不行：«BT»sudo bash bootstrap.sh --check«BT»（只读）。
+
+**方式 3 · 把仓库丢给你的 AI 智能体**
+Claude Code / Codex / Cursor / DSH 之类，把仓库链接给它并说：
+
+> 把这个仓库装到我的飞牛 NAS 上，按 AGENTS.md 走。装完把访问地址、账号密码告诉我，并跑完它的验收清单。
+
+仓库根目录的 **[AGENTS.md](AGENTS.md)** 就是给 AI 的操作手册：环境检查 → 安装 → 配置 API →
+5 条验收标准 → 常见失败对照表（含本机 DNS 被劫持、115 风控 405、端口被占、没有 Python 3.12 等）。
+它的「已知坑」全部来自这个项目的真实故障，不是泛泛而谈。
+
+装完打开 «BT»http://<NAS-IP>:8899«BT»（账号 «BT»admin«BT»，密码脚本会打印），**只剩两件事要人做**：
+① 「备份」页扫码登录 115；② 选要备份哪些目录。之后每天 01:10 自动跑。
+
+---
+
 ## 这个项目是 AI 写的（人只给思路）
 
 **全部代码、调试、测试、打包、发版，由 AI（[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)）完成；人类作者没有写过一行代码。**
@@ -82,7 +111,7 @@ cron */15   selfcheck.py    ──► 18 项自检 + 自愈 + 写活动流
 
 不想碰命令行就用这个：安装包自带 Python 3.12 与全部依赖，装完点桌面图标即用。
 
-1. 到 [Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载 `nas2-115-1.2.2.fpk`
+1. 到 [Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载 `nas2-115-1.3.0.fpk`
 2. 飞牛桌面 → **应用中心** → 右上角「**手动安装**」→ 选择这个 .fpk → 安装
 3. 装完桌面出现「**115 自动备份**」图标，点进去用 `admin` 登录
 4. **初始密码**：安装日志里会打印；也可以在 SSH 里看
@@ -101,29 +130,19 @@ cron */15   selfcheck.py    ──► 18 项自检 + 自愈 + 写活动流
 > 安装包用开发者证书签名需要飞牛开发者资质，这里发布的是**未签名包**（`fnpack --nosign`）。
 > 如果你的系统拒绝手动安装，请改用下面的源码方式，或到飞牛社区申请开发者证书后自行 `bash packaging/build-fpk.sh` 重打包。
 
-## 快速开始（源码方式）
+## 手动部署（不想用脚本）
 
-```bash
-git clone https://github.com/kelvinhedell-afk/nas-115-backup.git
-cd nas-115-backup
+«F»bash
+git clone https://github.com/kelvinhedell-afk/nas-115-backup.git /opt/nas2-115
+cd /opt/nas2-115
+python3.12 -m venv .venv && ./.venv/bin/pip install -r requirements.txt
+cp config.example.env config.env && $EDITOR config.env      # 至少改 SOURCE_DIRS
+sudo bash bootstrap.sh                                     # 建服务、写定时、健康检查
+«F»
 
-python3.12 -m venv .venv
-./.venv/bin/pip install -r requirements.txt
+«BT»bootstrap.sh«BT» 已覆盖旧文档里的 «BT»install-web.sh«BT» 全部步骤（那个文件名现在只是转发）。
+逐步手搓也行，见 [docs/INSTALL.md](docs/INSTALL.md)。
 
-cp config.example.env config.env
-$EDITOR config.env          # 至少改 SOURCE_DIRS
-
-sudo bash install-web.sh    # 建 systemd 服务，启动后打印随机密码
-```
-
-浏览器打开 `http://<NAS-IP>:8899`，用 `admin` + 打印出来的密码登录，然后：
-
-1. 「备份」页 → 「115 登录」→ 扫码登录（或粘贴 Cookie）
-2. 选备份源目录、填 115 目标目录
-3. 「运行中心」→ 点「立即同步」跑一次，看进度
-4. 「设置」页确认定时（默认每天 01:10）与上传窗口
-
-更细的步骤见 [docs/INSTALL.md](docs/INSTALL.md)。
 
 ## 配置说明（config.env）
 

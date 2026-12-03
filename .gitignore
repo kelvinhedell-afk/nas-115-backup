@@ -7,6 +7,7 @@ logs-*/
 # 本地配置与凭据
 config.env
 web.conf
+initial-password.txt
 rclone.conf
 *.pass
 state/115_cookies.json

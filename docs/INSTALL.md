@@ -1,153 +1,165 @@
 # 安装与首次配置
 
-> 目标读者：会用 SSH，但不熟悉本项目的朋友。全程约 20 分钟。
-> 只想点几下就用：直接看下面「方式 A」。
+> 两条路：**A 安装包**（点几下，不用命令行）和 **B 一条命令**（源码部署）。
+> 两条路装完都是同一个 WebUI，配置方式完全一样。
+> 全程 3–5 分钟；唯一必须人做的是「手机扫 115 二维码」。
 
-## 方式 A：装飞牛安装包（不用命令行）
+---
 
-1. 下载：<https://github.com/kelvinhedell-afk/nas-115-backup/releases> → `nas2-115-1.2.2.fpk`
-2. 飞牛桌面 → 应用中心 → 右上角「手动安装」→ 选这个 .fpk → 安装（约 1 分钟解包 177MB）
-3. 桌面出现「115 自动备份」→ 点开 → 账号 `admin`
+## 先做一次环境体检（可选，只读）
+
+```bash
+git clone https://github.com/kelvinhedell-afk/nas-115-backup.git
+cd nas-115-backup
+sudo bash bootstrap.sh --check
+```
+
+输出 12 行，每行是 ✓ / ! / ✗。退出码 0 = 可以装。**这步不写任何文件。**
+
+---
+
+## 方式 A：飞牛安装包（推荐给不想碰命令行的人）
+
+1. 打开 <https://github.com/kelvinhedell-afk/nas-115-backup/releases>，下载最新
+   `nas2-115-x.y.z.fpk`（约 55 MB）。
+2. 飞牛桌面 → **应用中心** → 右上角 **手动安装** → 选这个 .fpk → 安装（约 1 分钟）。
+3. 桌面出现 **「115 自动备份」** 图标，点开；账号 `admin`。
 4. 初始密码：
+
    ```bash
    sudo cat /vol1/@appdata/nas2-115/data/initial-password.txt
    ```
-   登录后到「设置 → 账号与密码」改掉。
-5. 后面的配置（115 登录、目录、定时）与方式 B 第 3 步之后完全一样。
 
-安装包结构（都在这一个包里，不联网装依赖）：
+   登录后到「设置 → 账号与密码」改成自己的。
+
+包内自带 Python 3.12 和依赖，**不联网**。结构：
 
 | 路径 | 内容 |
 | --- | --- |
-| `<app>/target/app` | 程序代码 + WebUI |
-| `<app>/target/runtime` | 内置 Python 3.12 |
-| `<app>/target/pylib` | p115client 等依赖 |
-| `/vol1/@appdata/nas2-115/data` | 配置、状态、日志（升级/卸载都保留） |
+| `/var/apps/nas2-115/target/app` | 程序 + WebUI |
+| `/var/apps/nas2-115/target/runtime` | 内置 Python 3.12 |
+| `/var/apps/nas2-115/target/pylib` | p115client 等依赖 |
+| `/vol1/@appdata/nas2-115/data` | 配置 / 状态 / 日志（升级、卸载都保留） |
 
-> 包是 `fnpack --nosign` 未签名版：签名需要飞牛开发者证书。若系统拒绝安装，走方式 B，
-> 或自己 `bash packaging/build-fpk.sh` 重打包。
+> 发布的是 `fnpack --nosign` 未签名包（签名要飞牛开发者证书）。
+> 系统拒绝安装时走方式 B，或自己 `bash packaging/build-fpk.sh` 重打包。
 
 ### 从源码部署升级到安装包
 
-直接用应用中心的「手动安装」装新版即可，**不用先卸载**（同一个 appname 覆盖安装 = 升级）。
-安装时脚本会自动：
+直接在应用中心「手动安装」装新版即可，**不用先卸载**（同 appname 覆盖 = 升级）。
+安装脚本会自动把 `config.env`、`web.conf`、`state/`、`logs/` 迁到
+`/vol1/@appdata/nas2-115/data`；几十 GB 的历史归档**只建软链接不复制**，所以**旧目录别删**。
 
-- 从旧目录（`project.path` 指向处，或 `data/legacy.path`，或限定范围搜索带
-  `SOURCE_DIRS` 的 `config.env`）把 `config.env`、`web.conf`、`state/`、`logs/` 迁到
-  `/vol1/@appdata/nas2-115/data`；
-- 体积大的目录（如 `state/snapshots` 里的历史归档，常见几十 GB）**只建软链接、不复制**，
-  所以旧目录**不要删**；
-- 迁移完自动启动服务（幂等，已在运行就跳过），桌面图标随即可用。
+---
 
-升级后如果 WebUI 变成「首次安装」样子（登录不上、要重新扫码），说明旧目录没被找到：
-填 `/vol1/@appdata/nas2-115/data/legacy.path` 指向旧目录后重启应用即可重新迁移。
+## 方式 B：一条命令（源码部署）
 
-## 方式 B：源码部署
-
-## 0. 检查环境
+前提：Debian 12 系（飞牛就是）、Python ≥ 3.12、root。
 
 ```bash
-uname -m                 # x86_64 / aarch64 均可
-python3 -V               # 需要 >= 3.12；低于此版本见文末「常见问题」
-id -u                    # 后面安装步骤需要 root
+git clone https://github.com/kelvinhedell-afk/nas-115-backup.git
+cd nas-115-backup
+sudo bash bootstrap.sh
 ```
 
-## 1. 取代码并装依赖
+它按顺序做（每一步都有输出，失败退出码非 0）：
 
-```bash
-sudo mkdir -p /opt/nas2-115 && sudo chown "$USER" /opt/nas2-115
-git clone https://github.com/kelvinhedell-afk/nas-115-backup.git /opt/nas2-115
-cd /opt/nas2-115
+1. 定位/复制程序目录（`--dir` 可指定）
+2. 找 `python3.13` / `python3.12`，断言 ≥ 3.12
+3. 建 `.venv`、装 `requirements.txt`
+4. 缺 `config.env` 就从示例复制；缺 `web.conf` 就生成随机密码并写 `initial-password.txt`（600）
+5. 端口若被别的服务占用 → **报错退出，不 kill 别人**（换 `--port 8900`）
+6. 建 systemd 服务并启动，**轮询 `/api/health` 直到真的通**
+7. 写三条定时（主同步 / 增量镜像 / 每 15 分钟自检）
+8. 跑一遍体检，打印地址 / 账号 / 密码
 
-python3.12 -m venv .venv
-./.venv/bin/pip install -U pip
-./.venv/bin/pip install -r requirements.txt
-```
+常用参数：
 
-> 如果系统 Python 低于 3.12：用 `uv` 或 `pyenv` 装一个 3.12，再用它建 venv；
-> p115client 依赖 3.12 的语法，低版本会直接 import 失败。
+| 参数 | 作用 |
+| --- | --- |
+| `--check` | 只体检，不改系统（可加 `--json` 给脚本/AI 用） |
+| `--port 8900` | 换端口（默认 8899） |
+| `--dir /opt/nas2-115` | 装到指定目录 |
+| `--no-start` | 只准备文件与依赖，不建服务 |
+| `--uninstall` | 停服务、删 systemd 单元，**保留配置和状态** |
 
-## 2. 写配置
+**重复跑同一条命令就是升级**：幂等，不会覆盖已有密码，也不会重复建服务。
 
-```bash
-cp config.example.env config.env
-$EDITOR config.env      # 改 SOURCE_DIRS / TARGET_ROOT
-```
+---
 
-最保守的配置（推荐第一次就这么用）：
+## 装完后的两件事（在网页里点）
 
-```ini
-UPLOAD_WINDOW="01:00-06:00"   # 半夜传，不打扰白天用网
-UPLOAD_RATE="5M"              # 家宽上行 100M 以内建议 5M~10M
-DUTY_ON=45
-DUTY_OFF=15
-DAILY_MAX_GB=200
-```
+打开 `http://<NAS-IP>:8899`，用 `admin` + 刚拿到的密码登录。
 
-## 3. 启动 WebUI
+### ① 登录 115
 
-```bash
-sudo bash install-web.sh
-```
+「备份」页 → 「115 登录」→ **扫码登录**（手机 115 App 扫屏幕上的码）。
+已有 Cookie 也可以直接粘贴。
 
-脚本会：建 `/etc/systemd/system/nas2-115-web.service`、随机生成登录密码写入 `web.conf`（权限 600）、
-启动服务并打印访问地址。**密码只打印一次**，忘了就 `sudo cat web.conf`。
+### ② 选目录 + 跑第一次
 
-## 4. 登录 115
+1. 「备份」页选**源目录**（可多选，比如 `/vol1/1000/Photos`）
+2. 填 115 上的**目标目录**（默认 `NAS备份`）
+3. 「运行中心」→ **立即同步**，看百分比 / 速度 / 当前文件
+4. 「设置」页确认定时（默认每天 **01:10**）与上传窗口
 
-打开 `http://<NAS-IP>:8899`：
+第一次会扫全量目录建索引，**几十万文件时几分钟到几十分钟都正常**，
+只要「当前文件」还在变就不是卡死。
 
-1. 「备份」页右上 → **扫码登录**（推荐）。手机 115 App 扫码即可，有效期很长。
-2. 或手动粘贴浏览器 Cookie（F12 → Network → 任一 `webapi.115.com` 请求 → Request Headers 的 `Cookie`）。
+---
 
-登录成功后点「测试连接」，能看到账号信息就说明通了。
+## 验收（建议逐条过一遍）
 
-## 5. 跑第一次同步
+| # | 检查 | 怎么做 | 期望 |
+| - | --- | --- | --- |
+| 1 | 服务在跑 | `sudo bash bootstrap.sh --check` | 端口 ✓、已安装 ✓ |
+| 2 | 定时已写 | `ls /etc/cron.d/nas2-115*` | 3 个文件，指向本次安装目录 |
+| 3 | 能备份 | 「立即同步」后看进度 | 百分比上升、失败 0 |
+| 4 | 自检全绿 | 「运行中心 → 立即自检」 | 18 项，异常 0 |
+| 5 | 云端有货 | 115 网页看 `NAS备份/<目录>` | 文件数 > 0 |
 
-「运行中心」→「立即同步」。第一次是全量，会很慢（限速 + 时间窗），进度会实时显示。
+更全的机器侧验收清单在 [AGENTS.md](../AGENTS.md) §3。
 
-如果看到 `HTTP 405`：那是 115 的 IP 级风控，程序会自动进入 2 小时冷却。
-**不要反复点**，等冷却结束再试；连续触发可能让 IP 进入更长封禁。
-
-## 6. 定时任务
-
-安装脚本会请求 `/api/cron` 让程序自己写 `/etc/cron.d/nas2-115`：
-
-```
-10 1 * * *     主同步（含核对与系统配置归档）
-30 3 * * *     快照镜像增量
-*/15 * * * *   自检
-```
-
-时间在「设置」页改，程序会自己重写 cron 文件（不需要你动 `/etc/cron.d`）。
-
-## 7. 可选：打包成飞牛应用（桌面图标 + 应用中心管理）
-
-只在飞牛 fnOS 上有意义：
-
-```bash
-curl -o /tmp/fnpack https://static2.fnnas.com/fnpack/fnpack-1.2.3-linux-amd64
-chmod +x /tmp/fnpack
-cd fnos-app && /tmp/fnpack build
-# 产物 ../../*.fpk，拖进飞牛「应用中心 → 手动安装」
-```
-
-`fnos-app/` 里已经写好 manifest（端口 8899、网关 socket、图标、安装/卸载回调）。
+---
 
 ## 常见问题
 
-**Q：Python 只有 3.10/3.11 怎么办？**
-用 `uv python install 3.12` 或 `pyenv install 3.12`，用它创建 venv 即可，不影响系统 Python。
+**Q：提示没有 Python 3.12？**
+用方式 A 的安装包（自带运行时）。或 `uv python install 3.12` / `pyenv install 3.12` 后再跑 `bootstrap.sh`。
 
-**Q：提示 `Permission denied` 读源目录？**
-本项目必须 root 运行（飞牛用户卷默认 `d---------` + `trimacl`，ACL 也不生效）。
+**Q：pip 装不上（没网 / 源不通）？**
+同样改用安装包；包里依赖是预置的。
 
-**Q：域名解析到 198.18.x.x 这类假 IP？**
-被 DNS 劫持了。项目自带 `doh.py`，会给 115 相关域名打 DoH 补丁；如仍不通，
-检查 `doh.py` 里 `HOSTS` 是否包含你需要的域名（例如 `115cdn.net` 漏了会 403）。
+**Q：端口 8899 被占用？**
+`sudo bash bootstrap.sh --port 8900`。脚本只会报错，不会去杀别人的进程。
 
-**Q：WebUI 打不开？**
-`systemctl status nas2-115-web`、`ss -lntp | grep 8899`、`journalctl -u nas2-115-web -n 50`。
+**Q：网页登录不上 / 忘了密码？**
+`sudo cat <安装目录>/initial-password.txt`；或看 `web.conf`（600）。
+应用中心安装的在 `/vol1/@appdata/nas2-115/data/` 下。
 
-**Q：能不用 WebUI 吗？**
-可以，所有功能都是独立脚本：`sync_direct.py`、`compare.py`、`snapshot_image.py`、`restore.py`、`selfcheck.py`。
+**Q：同步立刻失败，提到 405 / 风控？**
+115 对 IP 级限流。程序会写 `state/blocked_until` 自动冷却 2 小时，界面顶部有横幅；
+急的话点「清除冷却」（`POST /api/unblock`）。
+
+**Q：定时任务不执行？**
+「运行中心 → 立即自检」，C2 会按当前安装目录重建 cron。也可 `sudo <python> selfcheck.py`。
+
+**Q：想彻底卸载？**
+`sudo bash bootstrap.sh --uninstall` 停服务并删单元（数据保留）；
+应用中心安装的用应用中心的卸载（同样保留 `data`，想清干净再 `rm -rf /vol1/@appdata/nas2-115`）。
+
+---
+
+## 给 AI 智能体
+
+不要按本文件一步步操作，直接读 [AGENTS.md](../AGENTS.md)：它有机器可读的体检
+（`--check --json`）、一条命令安装、配置用 API（不是点界面）、5 条验收和常见失败对照表。
+
+---
+
+## 开发者：自己打包
+
+```bash
+bash packaging/build-fpk.sh          # 产物在 build/fpk/nas2-115-<version>.fpk
+```
+需要 `fnpack`（脚本会自动下载）。没有开发者证书时自动 `--nosign`。

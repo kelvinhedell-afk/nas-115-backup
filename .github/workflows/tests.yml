@@ -30,3 +30,11 @@ jobs:
 
       - name: UI render test
         run: node tests/test_ui_render.mjs
+
+      - name: Shell syntax + doctor JSON smoke
+        run: |
+          for f in bootstrap.sh install-web.sh run-first.sh packaging/build-fpk.sh fnos-app/cmd/*; do
+            bash -n "$f"
+          done
+          python3 doctor.py --json > /tmp/doctor.json || true
+          python3 -c "import json;d=json.load(open('/tmp/doctor.json'));assert d['schema']==1;assert len(d['checks'])>=10;print('doctor checks',len(d['checks']),'fails',d['fails'])"
