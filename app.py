@@ -611,6 +611,38 @@ def read_compare():
         return None
 
 
+COMPARE_PROGRESS = os.path.join(ROOT, "state", "compare_progress.json")
+
+
+def read_compare_progress():
+    """核对实时进度（阶段 / 当前文件 / 计数 / ETA），由 compare.py 每 0.5 秒写一次"""
+    try:
+        with open(COMPARE_PROGRESS, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def mark_compare_aborted(reason="已手动中止"):
+    """核对进程被 kill 时来不及写收尾，这里补一条，避免界面一直显示"进行中" """
+    p = read_compare_progress()
+    if not p or not p.get("running"):
+        return False
+    p["running"] = False
+    p["phase"] = "aborted"
+    p["phase_label"] = "已中止"
+    p["msg"] = reason
+    p["eta"] = 0
+    try:
+        tmp = COMPARE_PROGRESS + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(p, f, ensure_ascii=False)
+        os.replace(tmp, COMPARE_PROGRESS)
+    except Exception:
+        return False
+    return True
+
+
 def cron_state():
     try:
         with open(CRON, encoding="utf-8") as f:
@@ -973,8 +1005,19 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/qr":
                 st = read_json(QRST, {"state": "idle", "msg": "未开始"})
                 return self._send(200, {"ok": True, "running": qr_running(), "status": st})
+            if u.path == "/api/compare/progress":
+                prg = read_compare_progress()
+                run = comparing()
+                # 进程没了但进度还写着 running：说明被杀/断电，标记成中断，别让界面一直转
+                if prg and prg.get("running") and not run:
+                    mark_compare_aborted("核对进程已结束（未跑完）")
+                    prg = read_compare_progress()
+                return self._send(200, {"ok": True, "running": run,
+                                        "progress": prg, "data": read_compare()})
             if u.path == "/api/compare":
-                return self._send(200, {"ok": True, "running": comparing(), "data": read_compare()})
+                return self._send(200, {"ok": True, "running": comparing(),
+                                        "data": read_compare(),
+                                        "progress": read_compare_progress()})
             if u.path == "/api/remote":
                 p = (q.get("p") or ["cd2:/"])[0]
                 dirs, parent, err = remote_dirs(p)
@@ -1145,6 +1188,12 @@ class Handler(BaseHTTPRequestHandler):
                         pass
                 try:
                     os.remove(os.path.join(ROOT, "state", "compare.json"))
+                except Exception:
+                    pass
+                mark_compare_aborted("已手动中止（进度停在当前这一步）")
+                try:
+                    import activity
+                    activity.emit("compare", "核对已中止", "用户手动停止核对进程", "warn")
                 except Exception:
                     pass
                 return self._send(200, {"ok": True, "msg": ("已终止 %d 个核对进程" % killed) if killed else "没有在跑的核对"})

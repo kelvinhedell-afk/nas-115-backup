@@ -334,6 +334,7 @@ html[data-theme="light"] pre{background:#0f172a;color:#e2e8f0}
       <span class="sp"></span>
       <label class="sw"><input type="checkbox" id="cmpAuto" checked> 同步完成后自动核对</label>
     </div>
+    <div id="cmpLive" style="display:none"></div>
     <div id="cmpBody" class="sub">点“立即核对”会逐目录比对本地与 115 的文件名/大小，列出待上传的新文件。</div>
     <div id="cmpFiles" style="margin-top:12px"></div>
   </div>
@@ -1044,7 +1045,7 @@ loadHealth();
 setInterval(loadHealth, 60000);
 loadSelfCheck(); loadActivity();
 setInterval(loadSelfCheck, 30000);
-setInterval(loadActivity, 8000);
+setInterval(loadActivity, 5000);
 $('btnScRun').onclick=function(){
   var b=this; b.disabled=true; b.textContent='检测中…';
   post('api/selfcheck/run',{}).then(function(j){
@@ -1206,7 +1207,7 @@ function renderCompare(d, running){
     body.innerHTML='<div class="sub" style="padding:10px 2px'+(color?(';color:'+color):'')+'">'+txt+'</div>';
     filesEl.innerHTML='';
   }
-  if(running){ $('cmpMeta').textContent='核对进行中…'; $('cmpMeta').style.color='var(--warn)'; return; }
+  if(running){ return; }
   if(!d || !d.ts){ setEmpty('还没有核对记录。同步完成后会自动核对一次。'); $('cmpMeta').textContent='还没核对过'; return; }
   // 跑到一半的结果不能当成结论（进程被杀、断电、升级都会留下 done=false）
   if(d.done===false){
@@ -1281,6 +1282,7 @@ function renderCompare(d, running){
   try{ ageH=(Date.now()-new Date(d.ts.replace(/-/g,'/')).getTime())/3600000; }catch(e){}
   var stale=ageH>26;
   var head='最近核对：'+d.ts+(stale?('（'+Math.round(ageH)+' 小时前，已过期）'):'');
+  if(CMP_ABORT) head+=' · '+CMP_ABORT;
   if(d.partial) head+=' · 部分目录未读成功';
   head+='　待上传合计 '+totalNew+' 个';
   if(badCount) head+='  ·  '+badCount+' 个目录读取失败（多为 115 风控限流，稍后重试）';
@@ -1296,9 +1298,72 @@ function renderCompare(d, running){
     $('cmpMeta').style.color = consistent ? 'var(--ok)' : 'var(--txt-2)';
   }
 }
+var CMP_ABORT='', cmpPoll=0;
+function fmtSpan(s){
+  s=Number(s||0);
+  if(s<=0) return '—';
+  if(s<60) return Math.round(s)+' 秒';
+  if(s<3600) return Math.floor(s/60)+' 分 '+Math.round(s%60)+' 秒';
+  return Math.floor(s/3600)+' 时 '+Math.round((s%3600)/60)+' 分';
+}
+function fmtNum(n){
+  if(n===null||n===undefined||n==='') return '—';
+  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g,',');
+}
+function renderCompareLive(p, running){
+  var live=$('cmpLive'), d=p||{};
+  var pct=Math.max(0,Math.min(100,Math.round((d.pct||0)*100)));
+  var ph=d.phase_label||'准备中';
+  var bits=[];
+  if(d.phase==='walk'){
+    bits.push('已扫描本地 '+fmtNum(d.walk_dirs)+' 个目录 / '+fmtNum(d.walk_files)+' 个文件');
+  }else if(d.phase==='resolve'){
+    var done=Math.min(d.list_done||0, d.list_total||d.dirs_total||0);
+    bits.push('已读取 115 目录 '+fmtNum(done)+' / '+fmtNum(d.list_total||d.dirs_total));
+  }else if(d.phase==='compare'){
+    var c=d.counts||{};
+    bits.push('已比对文件 '+fmtNum(d.files_done)+' / '+fmtNum(d.files_total));
+    bits.push('匹配 '+fmtNum(c.match)+' · 待上传 '+fmtNum(c.missing)+' · 大小不一致 '+fmtNum(c.differ));
+  }
+  var srcTxt = d.src? ('第 '+(d.src_i||1)+'/'+(d.src_n||1)+' 个源目录 · '+String(d.src).split('/').filter(Boolean).pop()) : '';
+  var etaTxt = (d.eta&&d.eta>0) ? ('预计还需 '+fmtSpan(d.eta))
+             : ((d.phase==='walk'||d.phase==='start') ? '读完目录后才能估算剩余时间' : '正在估算剩余时间…');
+  var head='<div class="row" style="align-items:center;gap:10px;flex-wrap:wrap">'+
+    '<span class="pill" style="color:var(--brand);border-color:var(--brand)">'+ph+'</span>'+
+    (srcTxt?('<span class="sub">'+srcTxt+'</span>'):'')+
+    '<span class="sp"></span>'+
+    (d.elapsed?('<span class="sub">已用 '+fmtSpan(d.elapsed)+'</span>'):'')+
+    '<span class="sub" style="color:var(--warn)">'+etaTxt+'</span></div>';
+  var bar='<div class="bar" style="margin-top:10px"><div style="width:'+pct+'%"></div></div>';
+  var sub='<div class="sub" style="margin-top:8px">进度 <b>'+pct+'%</b>'+(bits.length?(' · '+bits.join(' · ')):'')+'</div>';
+  var cur=d.current? '<div class="sub" style="margin-top:2px;word-break:break-all">当前：'+d.current+'</div>' : '';
+  var msg=d.msg? '<div class="sub" style="margin-top:2px;color:var(--txt-3)">'+d.msg+'</div>' : '';
+  live.innerHTML=head+bar+sub+cur+msg;
+  live.style.display='block';
+  $('cmpMeta').textContent='核对进行中 · '+ph+' · '+pct+'%';
+  $('cmpMeta').style.color='var(--warn)';
+  $('cmpBody').innerHTML=''; $('cmpFiles').innerHTML='';
+}
 function loadCompare(){
-  fetch('api/compare').then(function(r){return r.json()}).then(function(j){
-    renderCompare(j.data, j.running);
+  fetch('api/compare/progress').then(function(r){return r.json()}).then(function(j){
+    var p=j.progress||null;
+    if(j.running){
+      renderCompareLive(p, true);
+      if(!cmpPoll) cmpPoll=setTimeout(function(){ cmpPoll=0; loadCompare(); }, 2000);
+      return;
+    }
+    if(cmpPoll){ clearTimeout(cmpPoll); cmpPoll=0; }
+    $('cmpLive').style.display='none';
+    $('btnCompare').disabled=false; $('btnCompare').textContent='立即核对';
+    CMP_ABORT='';
+    if(p && p.running===false && p.phase==='aborted'){
+      CMP_ABORT='上次核对被中止在「'+(p.phase_label||'中断')+'」'+(p.pct?('，进度 '+Math.round(p.pct*100)+'%'):'');
+    }
+    renderCompare(j.data, false);
+  }).catch(function(){
+    fetch('api/compare').then(function(r){return r.json()}).then(function(j){
+      renderCompare(j.data, j.running);
+    });
   });
 }
 $('cmpAuto').onchange=function(){
@@ -1320,17 +1385,12 @@ $('btnRepair').onclick=function(){
   }).catch(function(){ b.disabled=false; b.textContent='重传不一致文件'; });
 };
 $('btnCompare').onclick=function(){
-  this.disabled=true; var btn=this;
+  var btn=this; btn.disabled=true; btn.textContent='核对中…';
   post('api/compare').then(function(j){
     toast(j.msg,j.ok?'ok':'err');
-    var n=0;
-    var t=setInterval(function(){
-      n++; loadCompare();
-      fetch('api/compare').then(function(r){return r.json()}).then(function(k){
-        if(!k.running||n>600){ clearInterval(t); btn.disabled=false; renderCompare(k.data,false); }
-      });
-    },3000);
-  });
+    if(!j.ok){ btn.disabled=false; btn.textContent='立即核对'; }
+    setTimeout(loadCompare, 700);
+  }).catch(function(){ btn.disabled=false; btn.textContent='立即核对'; });
 };
 loadCompare();
 setInterval(loadCompare,15000);

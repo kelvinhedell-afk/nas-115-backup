@@ -43,7 +43,8 @@ const code = ["fmtSize", "fmtBytes", "currentSources", "renderCompare"].map(extr
 function makeEnv() {
   const els = {};
   const $ = (id) => (els[id] ||= { innerHTML: "", textContent: "", value: "", style: {} });
-  const api = new Function("$", code + "\nreturn {renderCompare, fmtSize, currentSources};")($);
+  const api = new Function("$", "var CMP_ABORT='';\n" + code +
+    "\nreturn {renderCompare, fmtSize, currentSources};")($);
   return { $, api, els };
 }
 
@@ -135,6 +136,74 @@ for (const c of cases) {
     }
   }
 }
-console.log("\n合计：断言 " + (cases.length - defects) + " 条，其中失败 " + failed +
-            " 条；已知缺陷用例 " + defects + " 条");
-process.exit(failed ? 1 : 0);
+// ---- 实时进度视图（renderCompareLive）：核对过程中必须看得出"到哪一步、预计多久" ----
+const liveCode = ["fmtSpan", "fmtNum", "renderCompareLive"].map(extractFunction).join("\n");
+
+function makeLiveEnv() {
+  const els = {};
+  const $ = (id) => (els[id] ||= { innerHTML: "", textContent: "", value: "", style: {} });
+  const api = new Function("$", liveCode + "\nreturn {renderCompareLive};")($);
+  return { $, api, els };
+}
+
+const liveCases = [
+  {
+    name: "读取目录阶段：显示已读 x/y 与预计剩余时间",
+    p: { phase: "resolve", phase_label: "读取 115 目录结构", pct: 0.4, list_done: 120, list_total: 320,
+         src: "/vol1/1000/Photos", src_i: 1, src_n: 1, elapsed: 80, eta: 133 },
+    expect: { html: ["已读取 115 目录 120 / 320", "预计还需 2 分 13 秒", "进度 <b>40%</b>", "已用 1 分 20 秒"],
+              meta: ["核对进行中", "40%"] },
+  },
+  {
+    name: "逐文件比对阶段：显示已比对数量与待上传/不一致计数",
+    p: { phase: "compare", phase_label: "逐个文件比对", pct: 0.62, files_done: 1200, files_total: 12000,
+         counts: { match: 1197, missing: 3, differ: 2 }, current: "/vol1/1000/Photos/a.jpg",
+         src: "/vol1/1000/Photos", src_i: 1, src_n: 1, elapsed: 95, eta: 58 },
+    expect: { html: ["已比对文件 1,200 / 12,000", "待上传 3", "大小不一致 2", "当前：/vol1/1000/Photos/a.jpg"],
+              meta: ["62%"] },
+  },
+  {
+    name: "扫描本地目录阶段：不编造预计时间",
+    p: { phase: "walk", phase_label: "扫描本地目录", pct: 0.1, walk_dirs: 120, walk_files: 8000,
+         src: "/vol1/1000/Photos", src_i: 1, src_n: 2, elapsed: 12, eta: 0 },
+    expect: { html: ["已扫描本地 120 个目录 / 8,000 个文件", "第 1/2 个源目录", "读完目录后才能估算剩余时间"] },
+    expectNot: { html: ["预计还需 0 秒"] },
+  },
+  {
+    name: "有进度但还不能估时：说正在估算，不显示 0 秒",
+    p: { phase: "compare", phase_label: "逐个文件比对", pct: 0.3, files_done: 2, files_total: 100,
+         counts: { match: 1, missing: 1, differ: 0 }, elapsed: 0, eta: null },
+    expect: { html: ["正在估算剩余时间"] },
+    expectNot: { html: ["预计还需 0 秒"] },
+  },
+  {
+    name: "pct 越界（>1）不能画出超过 100% 的条",
+    p: { phase: "compare", phase_label: "逐个文件比对", pct: 1.7, files_done: 10, files_total: 10,
+         counts: { match: 10, missing: 0, differ: 0 }, eta: 0 },
+    expect: { html: ["width:100%"] },
+    expectNot: { html: ["width:170%"] },
+  },
+];
+
+let liveFailed = 0;
+for (const c of liveCases) {
+  const { api, els } = makeLiveEnv();
+  api.renderCompareLive(c.p, true);
+  const html = els.cmpLive.innerHTML || "";
+  const meta = els.cmpMeta.textContent || "";
+  const hay = (k) => (k === "html" ? html : meta);
+  const ok = Object.entries(c.expect || {}).every(([k, subs]) => subs.every((s) => hay(k).includes(s))) &&
+             Object.entries(c.expectNot || {}).every(([k, subs]) => subs.every((s) => !hay(k).includes(s)));
+  console.log((ok ? "PASS          " : "FAIL          ") + c.name);
+  if (!ok) {
+    liveFailed++;
+    console.log("   期望：" + JSON.stringify(c.expect));
+    if (c.expectNot) console.log("   不应出现：" + JSON.stringify(c.expectNot));
+    console.log("   html=" + JSON.stringify(html.slice(0, 400)));
+    console.log("   meta=" + JSON.stringify(meta));
+  }
+}
+
+console.log("\n合计：断言 " + (cases.length - defects + liveCases.length) + " 条，其中失败 " +
+            (failed + liveFailed) + " 条；已知缺陷用例 " + defects + " 条");
+process.exit(failed + liveFailed ? 1 : 0);
