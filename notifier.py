@@ -24,6 +24,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 ALERTS = os.path.join(ROOT, "state", "alerts.jsonl")
 PUSH_STATE = os.path.join(ROOT, "state", "push_state.json")
 PUSH_STATUS = os.path.join(ROOT, "state", "push_status.json")
+PUSH_GATE = os.path.join(ROOT, "state", "push_gate.json")
 CONF = os.path.join(ROOT, "config.env")
 
 LEVELS = {"debug": 10, "info": 20, "notice": 25, "warn": 30, "error": 40, "critical": 50}
@@ -34,6 +35,14 @@ COLOR = {"debug": "#888", "info": "#2b6cb0", "notice": "#2b6cb0",
 HOST = "NAS→115 备份"
 SEND_URL = "https://www.pushplus.plus/send"
 MAX_ALERTS = 2000
+
+# 最近一次发送的细节（流水号 / 平台返回码），push() 写、_mark_result() 落盘。
+LAST = {}
+
+# PushPlus 平台自己的硬限制（官方文档：1 分钟 5 次请求；相同内容 1 小时 3 条）。
+# 超过时接口仍然返回 code=200 + 流水号，但消息**不会**投递——所以本地必须自己拦。
+GATE_MIN_GAP = 15      # 两次测试之间至少隔 15 秒
+GATE_MAX_PER_MIN = 5   # 1 分钟内最多 5 次
 
 ALERT_KEYS = ("debug", "info", "notice", "warn", "error", "critical")
 
@@ -114,7 +123,8 @@ def status():
     return {"token_set": bool(s["token"]), "level": s["level"], "daily_max": s["daily_max"],
             "enabled": s["enabled"], "today_pushed": st.get("day_count", 0),
             "last": st.get("last") or None, "last_ok": st.get("last_ok"),
-            "last_error": st.get("last_error", "")}
+            "last_error": st.get("last_error", ""), "last_id": st.get("last_id", ""),
+            "last_code": st.get("last_code")}
 
 
 def recent(n=50):
@@ -151,6 +161,37 @@ def _esc(s):
     return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
 
 
+CODE_HINT = {
+    900: "账号当日推送次数已用尽，平台不再投递",
+    902: "请求过于频繁，平台丢弃了这条",
+    903: "token 无效（可能被重置或复制不全）",
+    905: "账号未实名，平台禁止调用发送接口",
+    999: "token 为空",
+}
+
+
+def _gate_ok():
+    """本地限流：PushPlus 超频时不报错、只静默丢消息，所以先自己拦一道。"""
+    now = time.time()
+    rec = _load(PUSH_GATE, {"ts": []})
+    ts = []
+    for x in (rec.get("ts") or []):
+        try:
+            ts.append(float(x))
+        except Exception:
+            pass
+    ts = [t for t in ts if 0 <= now - t < 3600]
+    if ts and now - max(ts) < GATE_MIN_GAP:
+        return False, ("刚发过一条（不到 %d 秒）。PushPlus 对 1 分钟内超过 %d 次请求会**静默丢弃**，"
+                       "再点也算没发。请等 %d 秒后再试。" % (GATE_MIN_GAP, GATE_MAX_PER_MIN, GATE_MIN_GAP))
+    if len([t for t in ts if now - t < 60]) >= GATE_MAX_PER_MIN:
+        return False, ("1 分钟内已经发了 %d 次，到了 PushPlus 的频率上限，继续发只会被丢弃且不计投递。"
+                       "请 1 分钟后再点。" % GATE_MAX_PER_MIN)
+    ts.append(now)
+    _save(PUSH_GATE, {"ts": ts[-50:]})
+    return True, ""
+
+
 def push(level, title, detail="", extra=None, token=None, ignore_enabled=False):
     """真正发一条 PushPlus；返回 (ok, msg)。
 
@@ -178,9 +219,17 @@ def push(level, title, detail="", extra=None, token=None, ignore_enabled=False):
                 j = json.loads(txt)
             except Exception:
                 j = {"code": -1, "msg": txt[:120]}
-            if int(j.get("code", -1)) == 200:
+            code = int(j.get("code", -1))
+            if code == 200:
+                # data 是消息流水号。注意：200 只代表「平台受理了请求」，
+                # 投递是异步的，也可能被微信侧挡住——不要当成「用户已收到」。
+                LAST.clear()
+                LAST.update({"id": str(j.get("data") or ""), "code": 200, "msg": "已受理"})
                 return True, "ok"
-            last = "PushPlus 返回 code=%s msg=%s" % (j.get("code"), str(j.get("msg"))[:100])
+            LAST.clear()
+            LAST.update({"id": "", "code": code, "msg": str(j.get("msg") or "")[:120]})
+            last = "PushPlus code=%s（%s）%s" % (code, CODE_HINT.get(code, "未知原因"),
+                                               str(j.get("msg"))[:100])
         except Exception as e:
             last = "%s: %s" % (type(e).__name__, str(e)[:120])
         time.sleep(1.5 * (attempt + 1))
@@ -192,6 +241,7 @@ def _mark_result(ok, err=""):
     ps = _load(PUSH_STATUS, {})
     ps.update({"last": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                "last_ok": bool(ok), "last_error": "" if ok else str(err)[:200],
+               "last_id": LAST.get("id", ""), "last_code": LAST.get("code"),
                "day": st.get("day"), "day_count": st.get("day_count", 0)})
     _save(PUSH_STATUS, ps)
 
@@ -285,11 +335,23 @@ def selftest(token=None, level=None):
     tok = (token or s["token"] or "").strip()
     if not tok:
         return {"ok": False, "msg": "还没填 PushPlus token（先到 pushplus.plus 复制 token 填进来）"}
-    ok, msg = push("notice", "这是一条测试消息",
-                   "如果你在微信里看到这条，说明告警通道已经打通。", {"来源": "WebUI 手动测试"},
+    gate_ok, gate_msg = _gate_ok()
+    if not gate_ok:
+        return {"ok": False, "msg": gate_msg}
+    # 内容每次都带时间戳+随机码：PushPlus 对「相同内容 1 小时 3 条」会静默丢弃，
+    # 反复点测试如果发的是同一段文字，第 4 次起接口仍返回成功、微信却没有。
+    now = datetime.datetime.now()
+    stamp = now.strftime("%H:%M:%S")
+    nonce = "%04x" % (int(time.time() * 1000) % 0xFFFF)
+    ok, msg = push("notice", "通道自检 %s %s" % (stamp, nonce),
+                   "这是一条测试消息（编号 %s %s）。收到即说明微信侧通道正常。" % (stamp, nonce),
+                   {"来源": "WebUI 手动测试", "编号": nonce},
                    token=tok, ignore_enabled=True)
     _mark_result(ok, "" if ok else msg)
     if not ok:
-        return {"ok": False, "msg": "发送失败：" + msg}
-    note = "" if s["enabled"] else "（注意：推送开关当前是关闭的，正式告警仍不会推——勾选「启用推送」并保存后才生效）"
-    return {"ok": True, "msg": "已发送，请查看微信" + note}
+        return {"ok": False, "msg": "发送失败：" + msg, "code": LAST.get("code")}
+    mid = LAST.get("id") or ""
+    note = "" if s["enabled"] else " 另外：推送开关目前是关闭的，正式告警仍不会推——勾选「启用推送」并保存后才生效。"
+    return {"ok": True, "id": mid,
+            "msg": "已交给 PushPlus（流水号 %s）。注意：平台返回成功只代表「已受理」，投递是异步的；"
+                   "若 1 分钟内微信没反应，看下面「收不到怎么排查」。%s" % (mid or "—", note)}

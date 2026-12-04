@@ -31,12 +31,14 @@ class NotifierCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="nas2115-nt-")
         os.makedirs(os.path.join(self.tmp, "state"))
-        self._saved = {k: getattr(nt, k) for k in ("ALERTS", "PUSH_STATE", "PUSH_STATUS", "CONF", "push")}
+        self._saved = {k: getattr(nt, k) for k in ("ALERTS", "PUSH_STATE", "PUSH_STATUS",
+                                                  "PUSH_GATE", "CONF", "push")}
         self._act_path = activity.PATH
         st = os.path.join(self.tmp, "state")
         nt.ALERTS = os.path.join(st, "alerts.jsonl")
         nt.PUSH_STATE = os.path.join(st, "push_state.json")
         nt.PUSH_STATUS = os.path.join(st, "push_status.json")
+        nt.PUSH_GATE = os.path.join(st, "push_gate.json")
         nt.CONF = os.path.join(self.tmp, "config.env")
         activity.PATH = os.path.join(st, "activity.jsonl")
 
@@ -160,6 +162,29 @@ class NotifierCase(unittest.TestCase):
         self.assertTrue(j["ok"], j)
         self.assertEqual(len(self.sent), 1, "开关关着也要发出去，否则没法验证 token")
         self.assertIn("开关", j["msg"])
+
+    def test_selftest_blocks_rapid_refire(self):
+        """连点测试不能装成功：PushPlus 超频只会静默丢消息，所以要本地拦住并说明白。"""
+        j1 = nt.selftest(token="tok")
+        self.assertTrue(j1["ok"], j1)
+        j2 = nt.selftest(token="tok")
+        self.assertFalse(j2["ok"], "15 秒内的第二次必须被拦住")
+        self.assertEqual(len(self.sent), 1, "被拦住的那次不该真的发出去")
+        self.assertIn("静默", j2["msg"])
+
+    def test_selftest_content_changes_between_calls(self):
+        """相同内容 1 小时 3 条会被平台丢弃：测试文案必须每次不同。"""
+        self._saved_gap = nt.GATE_MIN_GAP
+        nt.GATE_MIN_GAP = 0
+        try:
+            nt.selftest(token="tok")
+            time.sleep(0.01)
+            nt.selftest(token="tok")
+        finally:
+            nt.GATE_MIN_GAP = self._saved_gap
+        self.assertEqual(len(self.sent), 2)
+        self.assertNotEqual(self.sent[0]["title"], self.sent[1]["title"],
+                            "两次测试的标题必须不同，否则会撞平台的「相同内容」限制")
 
     def test_selftest_accepts_unsaved_token(self):
         j = nt.selftest(token="fresh-from-page")

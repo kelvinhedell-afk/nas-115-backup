@@ -511,6 +511,16 @@ html[data-theme="light"] pre{background:#0f172a;color:#e2e8f0}
         <div class="sub" style="margin-top:10px;color:var(--warn)">
           推送只在 NAS 能连外网时发出；没有 token 或发送失败时，告警仍会记在「运行中心 → 告警推送」里，不会丢。
         </div>
+        <details id="ppDiag" style="margin-top:10px">
+          <summary class="sub" style="cursor:pointer">微信收不到消息？点开按这 5 条排查</summary>
+          <div class="sub" style="line-height:1.95;margin-top:6px">
+            ① 接口返回“已受理/流水号”≠ 微信已收到：PushPlus 是异步投递，平台受理后由微信侧决定是否弹出。<br>
+            ② 公众号里关掉「消息免打扰」：微信 → 公众号 <b>pushplus 推送加</b> → 右上角 ··· → 消息免打扰 关闭；并在「服务号通知聚合」里把它设为重要通知。<br>
+            ③ 公众号菜单 → <b>功能 → 消息开关 → 启用接收消息</b>（关掉就一条都收不到）。<br>
+            ④ 频率限制：1 分钟最多 5 次、相同内容 1 小时最多 3 条、每人每天 200 次；超了平台照样返回成功但**不投递**。本页已自带 15 秒间隔保护，测试文案每次带时间戳，避免撞「相同内容」。<br>
+            ⑤ 想看账号是否被限流：在公众号里发送文字 <b>请求次数</b> 查当日次数，发送 <b>解封时间</b> 查解封日期；一直未实名认证会返回 905。
+          </div>
+        </details>
       </div>
     </div>
   </div>
@@ -876,8 +886,9 @@ function testPush(){
   var b=$('btnPushTest'); b.disabled=true; b.textContent='发送中…';
   // 把页面上当前的 token / 等级一起带上：刚粘贴还没保存也能直接测通
   post('api/notify/test',{token:$('ppToken').value.trim(), level:$('ppLevel').value}).then(function(j){
-    toast(j.msg, j.ok?'ok':'err');
+    toast(j.ok?'已提交给 PushPlus':'发送失败', j.ok?'ok':'err');
     $('ppHint').textContent = j.msg;
+    var dg=$('ppDiag'); if(dg && !j.ok){ dg.open=true; }
     b.disabled=false; b.textContent='发送测试消息';
     setTimeout(loadAlerts, 1500);
   }).catch(function(){ b.disabled=false; b.textContent='发送测试消息'; toast('发送失败','err'); });
