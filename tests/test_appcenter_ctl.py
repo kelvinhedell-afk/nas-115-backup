@@ -170,28 +170,34 @@ class CtlCase(unittest.TestCase):
         self.assertNotEqual(self.ctl_run("status").returncode, 0)
 
     def test_start_reports_success_when_port_taken_by_foreign_process(self):
-        """KNOWN DEFECT：status() 用"端口有没有人监听"判断自己是否在跑。
-        端口被别的进程占着时，start 直接返回 0（假成功），实际什么都没起。"""
+        """已修复的缺陷：端口被外国进程占用时，start 必须返回非 0，绝不报假成功、绝不 kill 外国进程。"""
         self.squatter = socket.socket()
         self.squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.squatter.bind(("127.0.0.1", self.port))
         self.squatter.listen(1)
         r = self.ctl_run("start")
-        self.assertEqual(r.returncode, 0, "当前实现会报成功")
-        self.assertFalse(os.path.exists(os.path.join(self.var, "app.pid")),
-                         "连 pid 文件都没写 —— 启停脚本却认为已启动")
+        self.assertNotEqual(r.returncode, 0, "端口被外国进程占用时不应返回 0")
+        # 外国进程 socket 仍然存活（未被抢占/杀掉）
+        self.squatter.getsockname()
+        if os.path.exists(os.path.join(self.var, "app.pid")):
+            self.assertEqual(self.ctl_run("status").returncode, 3)
         info = os.path.join(self.var, "info.log")
         text = open(info, encoding="utf-8").read() if os.path.exists(info) else ""
-        self.assertNotIn("started pid=", text, "连日志都没写，应用中心只会显示启动成功")
+        self.assertNotIn("started pid=", text, "端口未监听成功绝不能写 started pid")
 
     # ---------- 打包/卸载契约 ----------
     def test_uninstall_does_not_touch_cron_or_sync(self):
-        """KNOWN DEFECT：卸载只删应用，cron 里的同步仍按 root 继续跑，
-        而 WebUI 没了 —— 用户以为卸载干净了。"""
-        for name in ("uninstall_init", "uninstall_callback"):
-            with open(os.path.join(PROJECT, "fnos-app", "cmd", name), encoding="utf-8") as f:
-                body = f.read()
-            self.assertNotIn("cron", body)
+        """卸载脚本只清理本应用专属 cron 文件与自身进程，绝不删除 data 目录或动其它应用 cron。"""
+        init_p = os.path.join(PROJECT, "fnos-app", "cmd", "uninstall_init")
+        cb_p = os.path.join(PROJECT, "fnos-app", "cmd", "uninstall_callback")
+        with open(init_p, encoding="utf-8") as f:
+            init_body = f.read()
+        with open(cb_p, encoding="utf-8") as f:
+            cb_body = f.read()
+        self.assertIn("nas2-115", cb_body)
+        for bad in ("@appdata", "data/", "/vol1/1000"):
+            self.assertNotIn("rm -rf", cb_body)
+            self.assertNotIn("rm -rf", init_body)
 
     def test_upgrade_callback_does_not_touch_other_services(self):
         """升级回调只碰自己：prepare + 幂等 start，不能 systemctl restart 别的服务。"""

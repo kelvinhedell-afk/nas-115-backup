@@ -140,8 +140,8 @@ html[data-theme="light"] pre{background:#0f172a;color:#e2e8f0}
   <aside class="sidebar">
     <div class="brand"><span class="logo">⇅</span>115 备份控制台</div>
     <nav class="nav">
+    <a href="#overview" data-nav="overview" class="on" aria-current="page"><span class="ic">⌂</span>概览</a>
     <a href="#center" data-nav="center"><span class="ic">◎</span>运行中心</a>
-    <a href="#overview" data-nav="overview"><span class="ic">⌂</span>概览</a>
     <a href="#backup" data-nav="backup"><span class="ic">⇅</span>备份</a>
     <a href="#system" data-nav="system"><span class="ic">⛁</span>系统备份</a>
     <a href="#restore" data-nav="restore"><span class="ic">⤾</span>恢复</a>
@@ -161,7 +161,7 @@ html[data-theme="light"] pre{background:#0f172a;color:#e2e8f0}
       <button id="btnTheme" title="切换深色/浅色">☀︎</button>
     </div>
     <div class="content">
-<section class="page on" data-page="center">
+<section class="page" data-page="center">
   <div class="card c12">
     <h2>现在在做什么</h2>
     <div id="nowDoing" class="sub">加载中…</div>
@@ -197,7 +197,7 @@ html[data-theme="light"] pre{background:#0f172a;color:#e2e8f0}
   </div>
 </section>
 
-<section class="page" data-page="overview">
+<section class="page on" data-page="overview">
   <div class="card c12">
     <h2>系统体检</h2>
     <div class="row" style="margin-bottom:10px">
@@ -571,27 +571,51 @@ html[data-theme="light"] pre{background:#0f172a;color:#e2e8f0}
 (function(){
   var links=[].slice.call(document.querySelectorAll('[data-nav]'));
   var pages=[].slice.call(document.querySelectorAll('.page'));
-  var titles={"overview": "概览", "backup": "备份", "system": "系统备份", "restore": "恢复", "settings": "设置", "logs": "日志"};
-  function show(k){
+  var titles={"overview": "概览", "center": "运行中心", "backup": "备份", "system": "系统备份", "restore": "恢复", "settings": "设置", "logs": "日志"};
+  function show(k, fromHash){
+    if(!titles[k]) k='overview';
     pages.forEach(function(p){p.classList.toggle('on',p.dataset.page===k)});
-    links.forEach(function(a){a.classList.toggle('on',a.dataset.nav===k)});
-    document.getElementById('pageTitle').textContent=titles[k]||'';
+    links.forEach(function(a){var on=a.dataset.nav===k;a.classList.toggle('on',on);if(on)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});
+    document.getElementById('pageTitle').textContent=titles[k];
     document.body.classList.remove('nav-open');
+    try{history.replaceState(null,'','#'+k)}catch(e){}
   }
-  links.forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();var k=a.dataset.nav;history.replaceState(null,'','#'+k);show(k)})});
+  links.forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();show(a.dataset.nav)})});
   document.getElementById('burger').onclick=function(){document.body.classList.toggle('nav-open')};
   document.getElementById('mask').onclick=function(){document.body.classList.remove('nav-open')};
-  var init=(location.hash||'#overview').slice(1); if(!titles[init]) init='overview'; show(init);
-  window.__showPage=show;
+  window.addEventListener('hashchange',function(){show((location.hash||'#overview').slice(1),true)});
+  show((location.hash||'#overview').slice(1),true);
+  if(!location.hash){try{history.replaceState(null,'','#overview')}catch(e){}}
+  window.__showPage=function(k){show(k,false)};
 })();
 </script>
 <script>
 var S={cfg:{},cron:{},logs:[],running:false};
-var filled=false, cronDirty=false, srcPath='/vol1/1000', dstPath='cd2:/';
+var filled=false, cronDirty=false, srcPath='/vol1/1000', dstPath='115open:/';
 function markCronDirty(){ cronDirty=true; $('cronHint').textContent='有未保存的修改'; }
 function $(id){return document.getElementById(id)}
+function esc(s){
+  var str=String(s==null?'':s), out='';
+  for(var i=0;i<str.length;i++){
+    var c=str.charCodeAt(i);
+    if(c===38) out+='&amp;';
+    else if(c===60) out+='&lt;';
+    else if(c===62) out+='&gt;';
+    else if(c===34) out+='&quot;';
+    else if(c===39) out+='&#39;';
+    else out+=str.charAt(i);
+  }
+  return out;
+}
 function toast(m,k){var d=document.createElement('div');d.className='tt '+(k||'');d.textContent=m;$('toast').appendChild(d);setTimeout(function(){d.remove()},4200)}
-function post(u,b){return fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})}).then(function(r){return r.json()})}
+function apiUrl(u){
+  u=String(u||'').replace(/^\/+/,'');
+  var p=location.pathname||'/';
+  var m=p.match(/^.*\/app\/nas2-115(?=\/|$)/);
+  if(m) return m[0]+'/'+u;
+  return '/'+u;
+}
+function post(u,b){return fetch(apiUrl(u),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})}).then(function(r){return r.json()})}
 
 function renderChips(){
   var lines=$('sources').value.split('\n').map(function(s){return s.trim()}).filter(Boolean);
@@ -646,7 +670,7 @@ function renderState(){
     filled=true;
   }
   $('stateText').textContent=S.running?'同步中':'空闲';
-  $('pidText').textContent=S.running?('PID '+S.pids.join(', ')):'没有正在运行的任务';
+  $('pidText').textContent=S.running?('PID '+(S.pids||[]).join(', ')):'没有正在运行的任务';
   $('status').className='pill '+(S.running?'on':'');
   $('dot').className='dot '+(S.running?'run':'');
   $('stxt').textContent=S.running?'正在同步':'待命';
@@ -662,7 +686,30 @@ function renderState(){
   renderRestore(S);
   if(!$('rsDir').value && S.restore_inbox){ $('rsDir').value=S.restore_inbox; }
   var sb=$('btnSys');
-  if(sb && !sb.disabled){ sb.textContent='立即备份系统'; }
+  if(sb){
+    if(S.sysbak_running && S.sysbak_running.length){ sb.disabled=true; sb.textContent='备份中…'; }
+    else { sb.disabled=false; sb.textContent='立即备份系统'; }
+  }
+  var sr=$('btnRbNow');
+  if(sr){
+    if(S.verify_running && S.verify_running.length){ sr.disabled=true; sr.textContent='回读中…'; }
+    else { sr.disabled=false; sr.textContent='立即回读'; }
+  }
+  var ss=$('btnScRun');
+  if(ss){
+    if(S.selfcheck_running && S.selfcheck_running.length){ ss.disabled=true; ss.textContent='检测中…'; }
+    else { ss.disabled=false; ss.textContent='立即自检'; }
+  }
+  var imgBusy=!!(S.snapshot_running && S.snapshot_running.length);
+  [['btnImgStart','打包并上传'],['btnImgInc','增量备份'],['btnImgResume','续传上次']].forEach(function(x){
+    var el=$(x[0]); if(!el) return;
+    el.disabled=imgBusy; el.textContent=imgBusy?'镜像任务运行中…':x[1];
+  });
+  var rp=$('btnRepair');
+  if(rp){
+    if(S.repair_running && S.repair_running.length){ rp.disabled=true; rp.textContent='重传中…'; }
+    else if(rp.textContent==='重传中…'){ rp.disabled=false; rp.textContent='重传不一致文件'; }
+  }
   var g=S.governor||{};
   if(g.window){
     $('govLine').textContent='上传策略：'+g.window+' · '+(g.rate?((g.rate/1048576).toFixed(1)+' MB/s'):'不限速')+
@@ -675,12 +722,16 @@ function renderState(){
   var note='';
   if(rs.ts){
     var done=(rs.files_done!=null?rs.files_done:'?')+(rs.files_total?('/'+rs.files_total):'');
-    if(rs.reason==='window') note='上次（'+rs.ts+'）：到上传时间窗结束为止，已处理 '+done+' 个文件，剩余留待下次';
-    else if(rs.reason==='quota') note='上次（'+rs.ts+'）：日配额用尽停止，已处理 '+done+' 个文件';
-    else if(rs.reason==='blocked') note='上次（'+rs.ts+'）：115 风控中止';
-    else if(rs.reason==='done') note='上次（'+rs.ts+'）：已完成，处理 '+done+' 个文件';
-    else if(rs.reason==='deferred') note='上次（'+rs.ts+'）：为镜像上传让路暂停，已处理 '+done+' 个文件，稍后自动续跑';
-    else if(rs.reason==='error') note='上次（'+rs.ts+'）：异常结束（码 '+rs.code+'），已处理 '+done+' 个文件';
+    var rts=(typeof rs.ts==='number'&&rs.ts>1000000000)?new Date(rs.ts*1000).toLocaleString('zh-CN',{hour12:false}):rs.ts;
+    if(rs.reason==='window') note='上次（'+rts+'）：到上传时间窗结束为止，已处理 '+done+' 个文件，剩余留待下次';
+    else if(rs.reason==='quota') note='上次（'+rts+'）：日配额用尽停止，已处理 '+done+' 个文件';
+    else if(rs.reason==='blocked'||rs.reason==='cooldown') note='上次（'+rts+'）：115 风控冷却中，未继续上传'+(rs.msg?('（'+rs.msg+'）'):'');
+    else if(rs.reason==='already_running') note='上次（'+rts+'）：已有同步进程在运行，本次未重复启动';
+    else if(rs.reason==='done') note='上次（'+rts+'）：已完成，处理 '+done+' 个文件';
+    else if(rs.reason==='partial_error') note='上次（'+rts+'）：部分文件未传成功（失败 '+(rs.errors!=null?rs.errors:'?')+' 个，已处理 '+done+' 个，下轮自动重试）';
+    else if(rs.reason==='deferred') note='上次（'+rts+'）：为镜像上传让路暂停，已处理 '+done+' 个文件，稍后自动续跑';
+    else if(rs.reason==='error'||rs.reason==='exception') note='上次（'+rts+'）：异常结束（码 '+rs.code+'），已处理 '+done+' 个文件'+(rs.msg?('：'+rs.msg):'');
+    else if(rs.reason) note='上次（'+rts+'）：'+rs.reason+'，已处理 '+done+' 个文件';
   }
   if(!note){
     var c=(S.cron||{});
@@ -750,8 +801,8 @@ function renderReadback(S){
   function row(name, ts, ok, extra){
     var c = (ts==null)?'var(--muted)':(ok?'var(--ok)':'var(--err)');
     var mark = (ts==null)?'·':(ok?'✓':'✕');
-    rows.push('<div class="it"><span class="nm" style="color:'+c+'">'+mark+' '+name+'</span>'+
-              '<span class="sub">'+(ts? ts+' '+(extra||'') : '未执行')+'</span></div>');
+    rows.push('<div class="it"><span class="nm" style="color:'+c+'">'+mark+' '+esc(name)+'</span>'+
+              '<span class="sub">'+(ts? esc(ts)+' '+esc(extra||'') : '未执行')+'</span></div>');
   }
   row('快照镜像头尾回读', vi.ts, vi.ok, vi.ok?'（头尾一致）':(vi.err||'（不一致）'));
   row('系统配置归档回读', vs.ts, vs.ok, vs.ok?'':'（有未通过项）');
@@ -762,38 +813,52 @@ function renderReadback(S){
   $('rbMeta').textContent = vi.ts ? ('最近回读：'+vi.ts) : '还没做过回读（每周日自动跑）';
   $('rbMeta').style.color = (vi.ts && !vi.ok) ? 'var(--err)' : 'var(--muted)';
 }
+function cronWhen(c){
+  if(!c || !c.enabled || !c.line) return '';
+  var f=String(c.line).split(/\s+/);
+  if(f.length<5) return '';
+  var mm=('0'+(c.minute||0)).slice(-2), hh=('0'+(c.hour||0)).slice(-2);
+  if(f[0].indexOf('*/')===0) return '每 '+f[0].slice(2)+' 分钟';
+  if(f[1]==='*') return '每小时第 '+(c.minute||0)+' 分钟';
+  var wd=['周日','周一','周二','周三','周四','周五','周六'];
+  var pre=(f[4]!=='*' && wd[Number(f[4])]) ? (wd[Number(f[4])]+' ') : '';
+  return pre+hh+':'+mm;
+}
 function renderCenter(S){
   // 现在在做什么：把各模块的实时状态拼成一句话
   var now=[];
   var p=S.progress||{};
   if(S.running){
     var st=(p.stat||{});
-    now.push('<b style="color:var(--ok)">主同步运行中</b> '+(p.src?('· '+p.src.split('/').pop()):'')+
-      ' · '+(st.percent||0)+'%'+(st.speed?(' · '+st.speed):'')+
-      (p.current?('<br><span class="sub">正在传：'+p.current.name+'</span>'):''));
+    now.push('<b style="color:var(--ok)">主同步运行中</b> '+(p.src?('· '+esc(p.src.split('/').pop())):'')+
+      ' · '+(st.percent||0)+'%'+(st.speed?(' · '+esc(st.speed)):'')+
+      (p.current?('<br><span class="sub">正在传：'+esc(p.current.name)+'</span>'):''));
   }
   var si=S.snapshot_image||{};
   var lbl={packing:'打包中',packed:'已打包待上传',waiting_window:'等待上传窗口',uploading:'上传中',
            done:'已完成',verify_failed:'校验未通过',blocked:'风控暂停',error:'失败',window_over:'窗口结束'}[si.stage];
-  if(si.stage&&si.stage!=='done'){ now.push('<b style="color:var(--warn)">快照镜像</b> '+lbl+(si.size?(' · '+(si.size/1073741824).toFixed(1)+' GB'):'')); }
-  if(S.restore_running){ var rp=S.restore_progress||{}; now.push('<b style="color:var(--warn)">恢复任务</b> '+(rp.detail||rp.stage||'')); }
+  if(si.stage&&si.stage!=='done'){ now.push('<b style="color:var(--warn)">快照镜像</b> '+esc(lbl||si.stage)+(si.size?(' · '+(si.size/1073741824).toFixed(1)+' GB'):'')); }
+  if(S.restore_running){ var rp=S.restore_progress||{}; now.push('<b style="color:var(--warn)">恢复任务</b> '+esc(rp.detail||rp.stage||'')); }
+  if(S.selfcheck_running && S.selfcheck_running.length){ now.push('<b style="color:var(--warn)">自检</b> 运行中'); }
+  if(S.repair_running && S.repair_running.length){ now.push('<b style="color:var(--warn)">重传</b> 运行中'); }
+  if(S.verify_running && S.verify_running.length){ now.push('<b style="color:var(--warn)">云端回读</b> 运行中'); }
+  if(S.sysbak_running && S.sysbak_running.length){ now.push('<b style="color:var(--warn)">系统配置备份</b> 运行中'); }
   var g=S.governor||{};
-  if(g.window){ now.push('<span class="sub">上传策略 '+g.window+' · '+(g.rate?(g.rate/1048576).toFixed(1)+' MB/s':'不限速')+
-    ' · 今日 '+(g.bytes_today/1073741824).toFixed(1)+' GB</span>'); }
+  if(g.window){ now.push('<span class="sub">上传策略 '+esc(g.window)+' · '+(g.rate?(g.rate/1048576).toFixed(1)+' MB/s':'不限速')+
+    ' · 今日 '+(Number(g.bytes_today||0)/1073741824).toFixed(1)+' GB</span>'); }
   if(!now.length){ now.push('<span class="sub">当前没有后台任务；下次定时：'+
-    ((S.cron&&S.cron.line)?S.cron.line.split(' root ')[0]:'未设置')+'</span>'); }
+    esc((S.cron&&S.cron.line)?S.cron.line.split(' root ')[0]:'未设置')+'</span>'); }
   $('nowDoing').innerHTML=now.join('<br>');
 
-  // 今天的计划
+  // 定时计划：全部来自真实 cron 文件（/api/state 的 cron / cron_inc / cron_self / cron_sys）
   var plan=[
-    ['01:10','主同步（增量上传已存在文件）'],
-    ['03:00','快照镜像上传（若有待传）'],
-    ['03:30','root 卷增量备份'],
-    ['每 15 分钟','自检 + 自动修复'],
-    ['周日 04:00','归档回读校验']
+    [cronWhen(S.cron)||'未启用','主同步（增量上传已存在文件）'],
+    [cronWhen(S.cron_inc)||'未启用','快照镜像增量（root 卷）'],
+    [cronWhen(S.cron_self)||'未启用','自检 + 自动修复'],
+    [cronWhen(S.cron_sys)||'未启用','系统配置备份 + 周日回读校验']
   ];
   $('planList').innerHTML=plan.map(function(x){
-    return '<div class="it"><span class="nm">'+x[0]+'</span><span class="sub">'+x[1]+'</span></div>';
+    return '<div class="it"><span class="nm">'+esc(x[0])+'</span><span class="sub">'+esc(x[1])+'</span></div>';
   }).join('');
 }
 function renderSelfCheck(d, hist){
@@ -803,26 +868,27 @@ function renderSelfCheck(d, hist){
   $('scMeta').textContent=d.ts+' · 异常 '+d.fail+' · 提醒 '+d.warn+' · 用时 '+(d.seconds||0)+'s';
   $('scMeta').style.color=d.fail?'var(--err)':(d.warn?'var(--warn)':'var(--ok)');
   $('scList').innerHTML=d.checks.map(function(c){
-    return '<div class="it"><span class="nm" style="color:'+color[c.level]+'">'+icon[c.level]+' '+c.name+'</span>'+
-           '<span class="sub">'+c.detail+'</span></div>';
+    var lv=color[c.level]?c.level:'ok';
+    return '<div class="it"><span class="nm" style="color:'+color[lv]+'">'+icon[lv]+' '+esc(c.name)+'</span>'+
+           '<span class="sub">'+esc(c.detail)+'</span></div>';
   }).join('');
   var fx=d.fixes||[];
-  $('scFixes').innerHTML=fx.length?('<span style="color:var(--warn)">已自动处理：'+fx.map(function(f){return f.action}).join('；')+'</span>'):'';
+  $('scFixes').innerHTML=fx.length?('<span style="color:var(--warn)">已自动处理：'+fx.map(function(f){return esc(f.action)}).join('；')+'</span>'):'';
 }
 function loadSelfCheck(){
-  fetch('api/selfcheck').then(function(r){return r.json()}).then(function(j){ renderSelfCheck(j.cur, j.hist); }).catch(function(){});
+  fetch(apiUrl('api/selfcheck')).then(function(r){return r.json()}).then(function(j){ renderSelfCheck(j.cur, j.hist); }).catch(function(){});
 }
 function renderActivity(items){
   if(!items||!items.length){ $('actList').innerHTML='<div class="sub" style="padding:8px">还没有活动记录</div>'; return; }
   var color={info:'var(--txt-2)',warn:'var(--warn)',error:'var(--err)',fail:'var(--err)'};
   $('actList').innerHTML=items.map(function(a){
-    return '<div class="it"><span class="sub" style="flex:0 0 128px">'+a.ts.slice(5,19)+'</span>'+
-           '<span class="nm" style="color:'+(color[a.lv]||'var(--txt-2)')+'">['+a.src+'] '+a.act+'</span>'+
-           '<span class="sub" style="flex:0 0 45%">'+(a.msg||'')+'</span></div>';
+    return '<div class="it"><span class="sub" style="flex:0 0 128px">'+esc(String(a.ts||'').slice(5,19))+'</span>'+
+           '<span class="nm" style="color:'+(color[a.lv]||'var(--txt-2)')+'">['+esc(a.src)+'] '+esc(a.act)+'</span>'+
+           '<span class="sub" style="flex:0 0 45%">'+esc(a.msg||'')+'</span></div>';
   }).join('');
 }
 function loadActivity(){
-  fetch('api/activity?n=60').then(function(r){return r.json()}).then(function(j){ renderActivity(j.items); }).catch(function(){});
+  fetch(apiUrl('api/activity?n=60')).then(function(r){return r.json()}).then(function(j){ renderActivity(j.items); }).catch(function(){});
 }
 
 /* ---------- 告警（PushPlus） ---------- */
@@ -843,16 +909,20 @@ function renderAlerts(items, st){
   }
   $('alertList').innerHTML=items.map(function(a){
     var lv=a.lv||'warn';
-    var st2 = a.queued===true ? '已推送' : (a.pushed===true ? '已推送' : (a.why?('未推：'+a.why):'已记录'));
-    return '<div class="it"><span class="sub" style="flex:0 0 132px">'+(a.ts||'').slice(5,19)+'</span>'+
-      '<span class="nm" style="flex:0 0 62px;color:'+(LVCLR[lv]||'var(--txt-2)')+'">'+(LVCN[lv]||lv)+'</span>'+
-      '<span class="nm" style="flex:1">'+ (a.title||'') +
-      (a.detail?('<br><span class="sub">'+String(a.detail).replace(/</g,'&lt;')+'</span>'):'') + '</span>'+
-      '<span class="sub" style="flex:0 0 90px;text-align:right">'+st2+'</span></div>';
+    var st2;
+    if(a.pushed===true) st2='已交 PushPlus';
+    else if(a.pushed===false) st2=(a.why?('未推：'+a.why):'未推');
+    else if(a.queued===true) st2='发送中';
+    else st2='已记录';
+    return '<div class="it"'+(a.pushed===false&&a.why?(' title="'+esc(a.why)+'"'):'')+'><span class="sub" style="flex:0 0 132px">'+esc(String(a.ts||'').slice(5,19))+'</span>'+
+      '<span class="nm" style="flex:0 0 62px;color:'+(LVCLR[lv]||'var(--txt-2)')+'">'+esc(LVCN[lv]||lv)+'</span>'+
+      '<span class="nm" style="flex:1">'+ esc(a.title||'') +
+      (a.detail?('<br><span class="sub">'+esc(a.detail)+'</span>'):'') + '</span>'+
+      '<span class="sub" style="flex:0 0 96px;text-align:right">'+esc(st2)+'</span></div>';
   }).join('');
 }
 function loadAlerts(){
-  fetch('api/alerts?n=20').then(function(r){return r.json()}).then(function(j){
+  fetch(apiUrl('api/alerts?n=20')).then(function(r){return r.json()}).then(function(j){
     renderAlerts(j.items, S.notify);
   }).catch(function(){});
 }
@@ -886,7 +956,7 @@ function testPush(){
   var b=$('btnPushTest'); b.disabled=true; b.textContent='发送中…';
   // 把页面上当前的 token / 等级一起带上：刚粘贴还没保存也能直接测通
   post('api/notify/test',{token:$('ppToken').value.trim(), level:$('ppLevel').value}).then(function(j){
-    toast(j.ok?'已提交给 PushPlus':'发送失败', j.ok?'ok':'err');
+    toast(j.msg || (j.ok?'已提交给 PushPlus':'发送失败'), j.ok?'ok':'err');
     $('ppHint').textContent = j.msg;
     var dg=$('ppDiag'); if(dg && !j.ok){ dg.open=true; }
     b.disabled=false; b.textContent='发送测试消息';
@@ -900,12 +970,13 @@ function renderHealth(h){
   $('healthMeta').textContent=h.ts+' · '+(h.fail?h.fail+' 项异常':(h.warn?h.warn+' 项提醒':'全部正常'));
   $('healthMeta').style.color=h.fail?'var(--err)':(h.warn?'var(--warn)':'var(--ok)');
   $('healthList').innerHTML=h.items.map(function(i){
-    return '<div class="it"><span class="nm" style="color:'+color[i.level]+'">'+icon[i.level]+' '+i.name+
-           '</span><span class="sub">'+i.detail+'</span></div>';
+    var lv=color[i.level]?i.level:'ok';
+    return '<div class="it"><span class="nm" style="color:'+color[lv]+'">'+icon[lv]+' '+esc(i.name)+
+           '</span><span class="sub">'+esc(i.detail)+'</span></div>';
   }).join('');
 }
 function loadHealth(){
-  fetch('api/health').then(function(r){return r.json()}).then(renderHealth).catch(function(){});
+  fetch(apiUrl('api/health')).then(function(r){return r.json()}).then(renderHealth).catch(function(){});
 }
 function renderRestore(S){
   var p=S.restore_progress||{}, r=S.restore||{};
@@ -919,9 +990,9 @@ function renderRestore(S){
   } else { $('rsProg').textContent=''; }
   if(r.ts){
     var ok=r.ok===true;
-    var steps=(r.steps||[]).map(function(s){return s.name+':'+(s.ok?'✓':'✕')}).join(' · ');
+    var steps=(r.steps||[]).map(function(s){return esc(s.name)+':'+(s.ok?'✓':'✕')}).join(' · ');
     $('rsResult').innerHTML='<div class="sub" style="color:'+(ok?'var(--ok)':'var(--warn)')+'">结论：'+
-      (ok?'恢复包完整且验收通过':'未通过'+(r.why?('（'+r.why+'）'):''))+' · '+r.ts+' · '+steps+'</div>';
+      (ok?'恢复包完整且验收通过':'未通过'+(r.why?('（'+esc(r.why)+'）'):''))+' · '+esc(r.ts)+' · '+steps+'</div>';
   }
 }
 function renderSystem(s, v){
@@ -947,7 +1018,7 @@ function renderSystem(s, v){
   $('sysMeta').textContent=txt;
   $('sysMeta').style.color = ((s.stale || al.length) ? 'var(--warn)' : (ok ? 'var(--ok)' : 'var(--warn)'));
   var rows=(s.artifacts||[]).map(function(a){
-    return '<div class="it"><span class="nm">'+(a.verified?'✓ ':'✕ ')+a.name+'</span>'+
+    return '<div class="it"><span class="nm">'+(a.verified?'✓ ':'✕ ')+esc(a.name)+'</span>'+
            '<span class="sub">'+fmtBytes(a.size)+'</span></div>';
   }).join('');
   $('sysList').innerHTML = rows ? '<div class="dirlist" style="max-height:160px">'+rows+'</div>' : '';
@@ -978,7 +1049,7 @@ function renderImage(si){
     if(si.changed!=null) lines.push('变化文件：'+si.changed+' 个'+(si.deleted?('，删除 '+si.deleted+' 个'):''));
   }
   if(si.stage==='error'&&si.err) lines.push('错误：'+(typeof si.err==='string'?si.err.slice(0,200):'上传被中断'));
-  $('imgInfo').innerHTML=lines.map(function(x){return '<div>'+x+'</div>'}).join('');
+  $('imgInfo').innerHTML=lines.map(function(x){return '<div>'+esc(x)+'</div>'}).join('');
   var pct=si.pct||(si.stage==='done'?100:0);
   $('imgBarWrap').style.display=(si.stage==='uploading'||si.stage==='done')?'block':'none';
   $('imgBar').style.width=Math.max(0,Math.min(100,pct))+'%';
@@ -986,7 +1057,7 @@ function renderImage(si){
   var files=(si.manifest?[['清单',si.manifest]]:[]);
   if(si.file) files.push(['镜像',si.file]);
   $('imgFiles').innerHTML=files.length?'<div class="dirlist" style="max-height:110px">'+
-    files.map(function(f){return '<div class="it"><span class="nm">'+f[0]+'</span><span class="sub">'+String(f[1]).split('/').pop()+'</span></div>'}).join('')+'</div>':'';
+    files.map(function(f){return '<div class="it"><span class="nm">'+esc(f[0])+'</span><span class="sub">'+esc(String(f[1]).split('/').pop())+'</span></div>'}).join('')+'</div>':'';
 }
 function renderDetail(p){
   var cur=p.current;
@@ -1002,7 +1073,7 @@ function renderDetail(p){
   $('recentList').innerHTML = rec.length ? rec.map(function(r){
     var color = r.st==='fail' ? 'var(--err)' : '#cdd6e4';
     var mark = r.st==='fail' ? '✕' : '✓';
-    return '<div class="it"><span class="nm" style="color:'+color+'">'+mark+' '+r.name+'</span>'+
+    return '<div class="it"><span class="nm" style="color:'+color+'">'+mark+' '+esc(r.name)+'</span>'+
            '<span class="sub">'+fmtBytes(r.size)+' / '+fmtDur(r.secs)+'</span></div>';
   }).join('') : '<div class="sub" style="padding:6px 8px">还没有完成的文件</div>';
   var dirs=p.dirs||[];
@@ -1014,13 +1085,13 @@ function renderDetail(p){
     var col = isCur ? 'var(--brand)' : 'var(--txt)';
     var fail = d.fail ? (' · 失败 '+d.fail) : '';
     return '<div class="it" style="'+(isCur?'background:rgba(59,130,246,.10)':'')+'">'+
-           '<span class="nm" style="color:'+col+'">'+mark+d.src.split('/').pop()+'</span>'+
+           '<span class="nm" style="color:'+col+'">'+mark+esc(d.src.split('/').pop())+'</span>'+
            '<span class="sub">'+d.files_done+'/'+d.files_total+fail+' · '+fmtBytes(d.bytes_done)+'</span>'+
            '<span class="sub" style="width:38px;text-align:right">'+pct+'%</span></div>';
   }).join('') : '<div class="sub" style="padding:6px 8px">-</div>';
   var errs=p.error_list||[];
   $('errList').innerHTML = errs.length ? errs.map(function(e){
-    return '<div class="it"><span class="nm" style="color:var(--err)">'+e+'</span></div>';
+    return '<div class="it"><span class="nm" style="color:var(--err)">'+esc(e)+'</span></div>';
   }).join('') : '<div class="sub" style="padding:6px 8px;color:var(--ok)">没有失败</div>';
 }
 function renderProgress(p){
@@ -1055,10 +1126,10 @@ function renderProgress(p){
   $('progDir').textContent='本目录进度 '+(dp<10?dp.toFixed(1):Math.round(dp))+'% · 文件 '+p.copied+(ft?('/'+ft):'')+' 个';
   $('progFile').textContent=p.last_file?('最近：'+p.last_file):'';
 }
-function refresh(){return fetch('api/state').then(function(r){return r.json()}).then(function(j){S=j;renderState()}).catch(function(){toast('无法连接服务','err')})}
+function refresh(){return fetch(apiUrl('api/state')).then(function(r){return r.json()}).then(function(j){S=j;renderState()}).catch(function(){toast('无法连接服务','err')})}
 function loadLog(){
   var f=$('logsel').value; if(!f) return;
-  fetch('api/log?f='+encodeURIComponent(f)).then(function(r){return r.json()}).then(function(j){
+  fetch(apiUrl('api/log?f='+encodeURIComponent(f))).then(function(r){return r.json()}).then(function(j){
     if(!j.ok){$('logbox').textContent=j.msg||'读取失败';return}
     var box=$('logbox'), atEnd=box.scrollTop+box.clientHeight>=box.scrollHeight-30;
     box.textContent=j.text||'（空）';
@@ -1069,7 +1140,7 @@ function loadLog(){
 }
 
 function loadSrc(p){
-  fetch('api/fs?p='+encodeURIComponent(p)).then(function(r){return r.json()}).then(function(j){
+  fetch(apiUrl('api/fs?p='+encodeURIComponent(p))).then(function(r){return r.json()}).then(function(j){
     srcPath=j.path||p; $('srcPath').textContent=srcPath;
     var list=$('srcList'); list.innerHTML='';
     if(!j.ok){ list.textContent='读取失败：'+(j.msg||''); }
@@ -1085,7 +1156,7 @@ function loadSrc(p){
   });
 }
 function loadDst(p){
-  fetch('api/remote?p='+encodeURIComponent(p)).then(function(r){return r.json()}).then(function(j){
+  fetch(apiUrl('api/remote?p='+encodeURIComponent(p))).then(function(r){return r.json()}).then(function(j){
     dstPath=j.path||p; $('dstPath').textContent=dstPath;
     var list=$('dstList'); list.innerHTML='';
     if(!j.ok){ list.textContent='读取失败：'+(j.msg||''); }
@@ -1117,7 +1188,7 @@ $('btnRun').onclick=function(){
     b.textContent=j.ok?'正在同步中…':'立即同步';
     setTimeout(refresh,800);
     setTimeout(function(){
-      fetch('api/progress').then(function(r){return r.json()}).then(function(k){
+      fetch(apiUrl('api/progress')).then(function(r){return r.json()}).then(function(k){
         S.running=k.running; S.progress=k.progress; renderProgress(k.progress||{});
         if(k.running) b.textContent='正在同步中…';
       }).catch(function(){});
@@ -1152,13 +1223,14 @@ $('btnTest').onclick=function(){
 };
 var qrTimer=null;
 function pollQr(){
-  fetch('api/qr').then(function(r){return r.json()}).then(function(j){
+  fetch(apiUrl('api/qr')).then(function(r){return r.json()}).then(function(j){
     var st=j.status||{};
     var hint=st.msg||'等待扫码…';
+    if(st.state==='starting') hint='正在生成二维码…';
     if(st.state==='waiting') hint='等待扫码（二维码 '+((st.gen)||1)+'，过期自动刷新）';
     if(st.state==='scanned') hint='已扫码，请在手机上点确认';
     $('qrHint').textContent=hint;
-    if(st.gen){ $('qrImg').src='api/qr.png?g='+st.gen+'&t='+Date.now(); }
+    if(st.gen){ $('qrImg').src=apiUrl('api/qr.png?g='+st.gen+'&t='+Date.now()); }
     if(st.state==='ok'){
       clearInterval(qrTimer); qrTimer=null;
       $('qrBox').style.display='none';
@@ -1169,30 +1241,45 @@ function pollQr(){
       clearInterval(qrTimer); qrTimer=null;
       $('qrHint').textContent=st.msg||'已结束';
     }
-  });
+  }).catch(function(){ $('qrHint').textContent='查询扫码状态失败（网络或服务暂时不可用），稍后自动重试'; });
+}
+function pollUntil(cond, done, maxMs){
+  var t0=Date.now();
+  var timer=setInterval(function(){
+    fetch(apiUrl('api/state')).then(function(r){return r.json()}).then(function(k){
+      S=k;
+      if(cond(k) || Date.now()-t0>maxMs){ clearInterval(timer); done(k); }
+    }).catch(function(){});
+  }, 2000);
+}
+function pollSnapshotDone(){
+  pollUntil(function(k){ return !(k.snapshot_running||[]).length; }, function(){ refresh(); }, 6*3600*1000);
 }
 $('btnImgStart').onclick=function(){
   var v=$('imgVol').value;
   if(v!=='root' && !confirm('打包 '+v+' 卷需要先占本地临时空间（可能数百 GB），继续？')) return;
   var b=this; b.disabled=true; b.textContent='启动中…';
   post('api/snapshot_image',{vol:v}).then(function(j){
-    toast(j.msg, j.ok?'ok':'err'); b.disabled=false; b.textContent='打包并上传';
-    setTimeout(refresh,1500);
+    toast(j.msg, j.ok?'ok':'err');
+    if(j.ok){ setTimeout(refresh,1500); pollSnapshotDone(); }
+    else { b.disabled=false; b.textContent='打包并上传'; }
   }).catch(function(){b.disabled=false;b.textContent='打包并上传'});
 };
 $('btnImgInc').onclick=function(){
   var v=$('imgVol').value, b=this;
   b.disabled=true; b.textContent='启动中…';
   post('api/snapshot_image',{vol:v,incremental:true}).then(function(j){
-    toast(j.msg, j.ok?'ok':'err'); b.disabled=false; b.textContent='增量备份';
-    setTimeout(refresh,1500);
+    toast(j.msg, j.ok?'ok':'err');
+    if(j.ok){ setTimeout(refresh,1500); pollSnapshotDone(); }
+    else { b.disabled=false; b.textContent='增量备份'; }
   }).catch(function(){b.disabled=false;b.textContent='增量备份'});
 };
 $('btnImgResume').onclick=function(){
   var b=this; b.disabled=true; b.textContent='启动中…';
   post('api/snapshot_image',{vol:$('imgVol').value, resume:true}).then(function(j){
-    toast(j.msg, j.ok?'ok':'err'); b.disabled=false; b.textContent='续传上次';
-    setTimeout(refresh,1500);
+    toast(j.msg, j.ok?'ok':'err');
+    if(j.ok){ setTimeout(refresh,1500); pollSnapshotDone(); }
+    else { b.disabled=false; b.textContent='续传上次'; }
   }).catch(function(){b.disabled=false;b.textContent='续传上次'});
 };
 $('btnHealth').onclick=loadHealth;
@@ -1213,13 +1300,16 @@ $('btnScRun').onclick=function(){
   var b=this; b.disabled=true; b.textContent='检测中…';
   post('api/selfcheck/run',{}).then(function(j){
     toast(j.msg, j.ok?'ok':'err');
-    setTimeout(function(){ loadSelfCheck(); b.disabled=false; b.textContent='立即自检'; }, 6000);
+    if(!j.ok){ b.disabled=false; b.textContent='立即自检'; return; }
+    pollUntil(function(k){ return !(k.selfcheck_running||[]).length; }, function(){
+      b.disabled=false; b.textContent='立即自检'; loadSelfCheck(); loadHealth();
+    }, 180000);
   }).catch(function(){ b.disabled=false; b.textContent='立即自检'; });
 };
 $('btnRsRemote').onclick=function(){
   var vol=$('rsVol').value;
   $('rsRemoteHint').textContent='查询中…';
-  fetch('api/restore/remote?vol='+encodeURIComponent(vol)).then(function(r){return r.json()}).then(function(j){
+  fetch(apiUrl('api/restore/remote?vol='+encodeURIComponent(vol))).then(function(r){return r.json()}).then(function(j){
     if(!j.ok){ $('rsRemoteHint').textContent=j.msg||'查询失败'; return; }
     if(!(j.files||[]).length){
       $('rsRemoteHint').textContent=j.msg||('115 上还没有 '+vol+' 卷的镜像');
@@ -1228,7 +1318,7 @@ $('btnRsRemote').onclick=function(){
     $('rsRemoteHint').textContent='115 上共 '+j.files.length+' 个归档（最新在上）';
     $('rsRemoteList').innerHTML='<div class="dirlist" style="max-height:140px;margin-bottom:8px">'+
       j.files.map(function(f){
-        return '<div class="it"><span class="nm">'+f.name+'</span><span class="sub">'+(f.size/1073741824).toFixed(2)+' GB</span></div>';
+        return '<div class="it"><span class="nm">'+esc(f.name)+'</span><span class="sub">'+(Number(f.size||0)/1073741824).toFixed(2)+' GB</span></div>';
       }).join('')+'</div>';
   }).catch(function(){ $('rsRemoteHint').textContent='查询失败'; });
 };
@@ -1240,16 +1330,16 @@ $('rsFrom').onchange=function(){
 };
 $('btnRsScan').onclick=function(){
   var d=$('rsDir').value.trim()||'/vol1/恢复包';
-  fetch('api/restore/scan?dir='+encodeURIComponent(d)).then(function(r){return r.json()}).then(function(j){
+  fetch(apiUrl('api/restore/scan?dir='+encodeURIComponent(d))).then(function(r){return r.json()}).then(function(j){
     if(j.err){ $('rsList').textContent='读取失败：'+j.err; return; }
     if(!j.files.length){
-      $('rsList').innerHTML='<span style="color:var(--warn)">该目录里没有归档文件（'+j.dir+'）。</span><br>'+
+      $('rsList').innerHTML='<span style="color:var(--warn)">该目录里没有归档文件（'+esc(j.dir)+'）。</span><br>'+
         '两种做法：① 来源选「从 115 自动下载」，不需要本地文件；② 把从 115 下载的 .tar.zst 与 .manifest.jsonl.zst 放进该目录后再扫描。';
       return;
     }
     var names={snapshot:'快照镜像',config:'系统配置',settings:'设置包',manifest:'校验清单',other:'其它'};
     $('rsList').innerHTML=j.files.map(function(f){
-      return '<div class="it"><span class="nm">'+f.name+'</span><span class="sub">'+(names[f.kind]||f.kind)+' · '+fmtBytes(f.size)+'</span></div>';
+      return '<div class="it"><span class="nm">'+esc(f.name)+'</span><span class="sub">'+esc(names[f.kind]||f.kind)+' · '+fmtBytes(f.size)+'</span></div>';
     }).join('');
   }).catch(function(){ $('rsList').textContent='扫描失败'; });
 };
@@ -1259,7 +1349,7 @@ $('btnRsGo').onclick=function(){
   if(m==='apply' && !confirm('正式恢复会覆盖 /vol1 下同名文件（验收通过后才落位）。继续？')) return;
   if(from115 && !confirm('将从 115 下载该卷的最新镜像（可能数十 GB，按限速需要较长时间），然后'+({check:'仅检查',dry:'解包验收',apply:'验收并写入正式路径'}[m])+'。继续？')) return;
   var b=this; b.disabled=true; b.textContent='启动中…';
-  post('api/restore/start',{dir:d,mode:m,from115:from115,vol:vol}).then(function(j){
+  post('api/restore/start',{dir:d,mode:m,from115:from115,vol:vol,confirm:m==='apply'}).then(function(j){
     toast(j.msg, j.ok?'ok':'err');
     b.disabled=false; b.textContent='开始';
     setTimeout(refresh, 1500);
@@ -1275,17 +1365,17 @@ $('btnGov').onclick=function(){
 };
 $('btnSys').onclick=function(){
   var b=this; b.disabled=true; b.textContent='启动中…';
+  var oldTs=(S.system&&S.system.ts)||'';
   post('api/system_backup').then(function(j){
     toast(j.msg, j.ok?'ok':'err');
-    b.disabled=false; b.textContent='立即备份系统';
+    if(!j.ok){ b.disabled=false; b.textContent='立即备份系统'; return; }
+    b.textContent='备份中…';
     setTimeout(refresh, 1500);
-    var n=0, t=setInterval(function(){
-      n++; refresh();
-      fetch('api/state').then(function(r){return r.json()}).then(function(k){
-        if(k.system && k.system.ts && n>2){ clearInterval(t); renderSystem(k.system); }
-        if(n>40) clearInterval(t);
-      }).catch(function(){});
-    }, 4000);
+    pollUntil(function(k){ var ts=(k.system&&k.system.ts)||''; return !(k.sysbak_running||[]).length && ts && ts!==oldTs; }, function(k){
+      b.disabled=false; b.textContent='立即备份系统';
+      if(k&&k.system) renderSystem(k.system, k.system_verify);
+      refresh();
+    }, 900000);
   }).catch(function(){ b.disabled=false; b.textContent='立即备份系统'; toast('启动失败','err'); });
 };
 $('btnUnblock').onclick=function(){
@@ -1388,15 +1478,16 @@ function renderCompare(d, running){
   }
   var rows=[], totalNew=0, differTotal=0;
   var active=currentSources();
-  d.sources.filter(function(s){return !active.length || active.indexOf(s.src)>=0}).forEach(function(s){
+  var srcList=(d.sources||[]).filter(function(s){return !active.length || active.indexOf(s.src)>=0});
+  srcList.forEach(function(s){
     var c=s.counts||{};
     var bad=!!s.error;
     var cell=function(v,color){ return '<td style="padding:6px 8px;text-align:right;color:'+(color||'inherit')+'">'+(bad?'—':v)+'</td>' };
     totalNew += c.missing||0;
     differTotal += c.differ||0;
-    rows.push('<tr><td style="padding:6px 8px">'+s.src+
-        (bad?'<div class="sub" style="color:var(--err)">'+s.error+'</div>':'')+
-        (!bad && s.note?'<div class="sub">'+s.note+'</div>':'')+'</td>'+
+    rows.push('<tr><td style="padding:6px 8px">'+esc(s.src)+
+        (bad?'<div class="sub" style="color:var(--err)">'+esc(s.error)+'</div>':'')+
+        (!bad && s.note?'<div class="sub">'+esc(s.note)+'</div>':'')+'</td>'+
       '<td style="padding:6px 8px;text-align:right">'+(s.local_files||0)+'</td>'+
       '<td style="padding:6px 8px;text-align:right">'+fmtSize(s.local_bytes)+'</td>'+
       cell(c.match||0)+
@@ -1410,55 +1501,55 @@ function renderCompare(d, running){
     '<th style="text-align:right">115 已有</th><th style="text-align:right">待上传</th><th style="text-align:right">大小不一致</th>'+
     '<th style="text-align:right">耗时</th></tr></thead><tbody>'+rows.join('')+'</tbody></table>';
   $('cmpBody').innerHTML=html;
-  var diffs=[];
-  (d.sources||[]).forEach(function(s){
+  // 统一按当前选中的源目录过滤后再统计与列明细，避免表格与明细口径不一致
+  var diffs=[], files=[];
+  srcList.forEach(function(s){
     (s.differ_files||[]).forEach(function(f){ diffs.push({src:s.src.split('/').pop(), p:f.path, l:f.local, r:f.remote}) });
+    (s.new_files||[]).forEach(function(f){ files.push(s.src.split('/').pop()+'/'+f.path+'  ('+fmtSize(f.size)+')') });
   });
-  var files=[];
-  d.sources.filter(function(s){return !active.length || active.indexOf(s.src)>=0}).forEach(function(s){ (s.new_files||[]).forEach(function(f){ files.push(s.src.split('/').pop()+'/'+f.path+'  ('+fmtSize(f.size)+')') }) });
+  var filesHtml='';
   if(totalNew>0){
     var shown=Math.min(50, files.length);
     var cmpHead=(totalNew>files.length)
       ? ('待上传文件（共 '+totalNew+' 个，明细只记了前 '+files.length+' 个，此处列出 '+shown+' 个）')
       : ('待上传文件（共 '+totalNew+' 个）');
-    $('cmpFiles').innerHTML='<div class="sub" style="margin-bottom:6px">'+cmpHead+'</div>'+
-      (files.length ? '<pre>'+files.slice(0,shown).join('\n')+'</pre>'
+    filesHtml='<div class="sub" style="margin-bottom:6px">'+cmpHead+'</div>'+
+      (files.length ? '<pre>'+esc(files.slice(0,shown).join('\n'))+'</pre>'
                     : '<div class="sub" style="color:var(--warn)">明细里没有文件名，可在日志中查看</div>');
-  }else{
-    $('cmpFiles').innerHTML = differTotal
-      ? '<div class="sub" style="color:var(--warn)">有 '+differTotal+' 个文件两边大小不一致（点上方按钮重传）</div>'
-      : '<div class="sub" style="color:var(--ok)">所有目录都读取成功，且没有待上传文件</div>';
-    if(diffs.length){
-      $('cmpFiles').innerHTML='<div class="sub" style="color:var(--warn);margin-bottom:6px">有 '+differTotal+
-        ' 个文件两边大小不一致（点上方按钮重传），下面列出前 '+Math.min(50, diffs.length)+' 个：</div><pre>'+
-        diffs.slice(0,50).map(function(x){return x.src+'/'+x.p+'  本地 '+fmtBytes(x.l)+' / 云端 '+fmtBytes(x.r)}).join('\n')+'</pre>';
-    }
+  }else if(differTotal){
+    filesHtml='<div class="sub" style="color:var(--warn);margin-bottom:6px">有 '+differTotal+
+      ' 个文件两边大小不一致（点上方按钮重传）'+(diffs.length?('，下面列出前 '+Math.min(50, diffs.length)+' 个：'):'')+'</div>'+
+      (diffs.length?('<pre>'+esc(diffs.slice(0,50).map(function(x){return x.src+'/'+x.p+'  本地 '+fmtBytes(x.l)+' / 云端 '+fmtBytes(x.r)}).join('\n'))+'</pre>'):'');
   }
   if(differTotal){
     $('btnRepair').style.display='inline-block';
     $('btnRepair').textContent='重传不一致文件（'+differTotal+' 个）';
   } else { $('btnRepair').style.display='none'; }
-  var badCount=(d.sources||[]).filter(function(s){return s.error}).length;
-  var allRead=(d.sources||[]).length>0 && badCount===0;
+  var badCount=srcList.filter(function(s){return s.error}).length;
+  var allRead=srcList.length>0 && badCount===0;
   var consistent=allRead && totalNew===0 && differTotal===0;
+  if(!filesHtml && allRead){
+    filesHtml='<div class="sub" style="color:var(--ok)">所有目录都读取成功，且没有待上传文件</div>';
+  }
   var ageH=0;
-  try{ ageH=(Date.now()-new Date(d.ts.replace(/-/g,'/')).getTime())/3600000; }catch(e){}
-  var stale=ageH>26;
+  try{ ageH=(Date.now()-new Date(String(d.ts).replace(/-/g,'/')).getTime())/3600000; }catch(e){}
+  var stale=isFinite(ageH)&&ageH>26;
   var head='最近核对：'+d.ts+(stale?('（'+Math.round(ageH)+' 小时前，已过期）'):'');
   if(CMP_ABORT) head+=' · '+CMP_ABORT;
   if(d.partial) head+=' · 部分目录未读成功';
   head+='　待上传合计 '+totalNew+' 个';
   if(badCount) head+='  ·  '+badCount+' 个目录读取失败（多为 115 风控限流，稍后重试）';
   $('cmpMeta').textContent=head;
-  if(badCount||stale){
+  var warns=[];
+  if(badCount) warns.push('⚠ 有 '+badCount+' 个目录没能读取，<b>本结果不完整</b>：无法据此判断是否一致。');
+  if(d.blocked) warns.push('⚠ 本次核对中途遇到 115 风控而停止，<b>结果不完整</b>。');
+  if(stale) warns.push('⚠ 这份核对结果已 '+Math.round(ageH)+' 小时未更新，仅供参考。下次同步结束后会自动重新核对。');
+  if(warns.length){
     $('cmpMeta').style.color='var(--warn)';
-    var warnTxt = badCount ? ('⚠ 有 '+badCount+' 个目录没能读取，<b>本结果不完整</b>：无法据此判断是否一致。')
-                            : ('⚠ 这份核对结果已 '+Math.round(ageH)+' 小时未更新，仅供参考。下次同步结束后会自动重新核对。');
-    $('cmpFiles').innerHTML='<div class="sub" style="color:var(--warn)">'+warnTxt+'</div>'+(files.length?
-      '<div class="sub" style="margin-top:8px">已读到的待上传文件（最多列 50 个，共 '+files.length+' 个）</div><pre>'+
-      files.slice(0,50).join('\n')+'</pre>':'');
+    filesEl.innerHTML='<div class="sub" style="color:var(--warn)">'+warns.join('<br>')+'</div>'+(filesHtml?('<div style="margin-top:8px">'+filesHtml+'</div>'):'');
   }else{
     $('cmpMeta').style.color = consistent ? 'var(--ok)' : 'var(--txt-2)';
+    filesEl.innerHTML=filesHtml;
   }
 }
 var CMP_ABORT='', cmpPoll=0;
@@ -1492,15 +1583,15 @@ function renderCompareLive(p, running){
   var etaTxt = (d.eta&&d.eta>0) ? ('预计还需 '+fmtSpan(d.eta))
              : ((d.phase==='walk'||d.phase==='start') ? '读完目录后才能估算剩余时间' : '正在估算剩余时间…');
   var head='<div class="row" style="align-items:center;gap:10px;flex-wrap:wrap">'+
-    '<span class="pill" style="color:var(--brand);border-color:var(--brand)">'+ph+'</span>'+
-    (srcTxt?('<span class="sub">'+srcTxt+'</span>'):'')+
+    '<span class="pill" style="color:var(--brand);border-color:var(--brand)">'+esc(ph)+'</span>'+
+    (srcTxt?('<span class="sub">'+esc(srcTxt)+'</span>'):'')+
     '<span class="sp"></span>'+
     (d.elapsed?('<span class="sub">已用 '+fmtSpan(d.elapsed)+'</span>'):'')+
     '<span class="sub" style="color:var(--warn)">'+etaTxt+'</span></div>';
   var bar='<div class="bar" style="margin-top:10px"><div style="width:'+pct+'%"></div></div>';
   var sub='<div class="sub" style="margin-top:8px">进度 <b>'+pct+'%</b>'+(bits.length?(' · '+bits.join(' · ')):'')+'</div>';
-  var cur=d.current? '<div class="sub" style="margin-top:2px;word-break:break-all">当前：'+d.current+'</div>' : '';
-  var msg=d.msg? '<div class="sub" style="margin-top:2px;color:var(--txt-3)">'+d.msg+'</div>' : '';
+  var cur=d.current? '<div class="sub" style="margin-top:2px;word-break:break-all">当前：'+esc(d.current)+'</div>' : '';
+  var msg=d.msg? '<div class="sub" style="margin-top:2px;color:var(--txt-3)">'+esc(d.msg)+'</div>' : '';
   live.innerHTML=head+bar+sub+cur+msg;
   live.style.display='block';
   $('cmpMeta').textContent='核对进行中 · '+ph+' · '+pct+'%';
@@ -1508,7 +1599,7 @@ function renderCompareLive(p, running){
   $('cmpBody').innerHTML=''; $('cmpFiles').innerHTML='';
 }
 function loadCompare(){
-  fetch('api/compare/progress').then(function(r){return r.json()}).then(function(j){
+  fetch(apiUrl('api/compare/progress')).then(function(r){return r.json()}).then(function(j){
     var p=j.progress||null;
     if(j.running){
       renderCompareLive(p, true);
@@ -1524,7 +1615,7 @@ function loadCompare(){
     }
     renderCompare(j.data, false);
   }).catch(function(){
-    fetch('api/compare').then(function(r){return r.json()}).then(function(j){
+    fetch(apiUrl('api/compare')).then(function(r){return r.json()}).then(function(j){
       renderCompare(j.data, j.running);
     });
   });
@@ -1535,16 +1626,25 @@ $('cmpAuto').onchange=function(){
 };
 $('btnRbNow').onclick=function(){
   var b=this; b.disabled=true; b.textContent='回读中…';
-  post('api/verify_system',{}).then(function(){
-    setTimeout(function(){ refresh(); b.disabled=false; b.textContent='立即回读'; }, 8000);
+  var oldTs=(S.system_verify&&S.system_verify.ts)||'';
+  post('api/verify_system',{}).then(function(j){
+    toast(j.msg, j.ok?'ok':'err');
+    if(!j.ok){ b.disabled=false; b.textContent='立即回读'; return; }
+    pollUntil(function(k){ var ts=(k.system_verify&&k.system_verify.ts)||''; return !(k.verify_running||[]).length && ts && ts!==oldTs; }, function(){
+      b.disabled=false; b.textContent='立即回读'; refresh();
+    }, 1800000);
   }).catch(function(){ b.disabled=false; b.textContent='立即回读'; });
 };
 $('btnRepair').onclick=function(){
-  if(!confirm('将逐个删除 115 上的不一致文件并重新上传（只处理核对列出的这些）。继续？')) return;
+  if(!confirm('先把不一致的本地文件重新上传到 115，核验新文件通过后，再把旧文件移入 115 回收站（失败不会先删旧文件）。只处理核对列出的不一致文件。继续？')) return;
   var b=this; b.disabled=true; b.textContent='重传中…';
+  var oldTs=(S.repair&&S.repair.ts)||'';
   post('api/compare/repair',{}).then(function(j){
     toast(j.msg, j.ok?'ok':'err');
-    setTimeout(function(){ b.disabled=false; b.textContent='重传不一致文件'; refresh(); }, 3000);
+    if(!j.ok){ b.disabled=false; b.textContent='重传不一致文件'; return; }
+    pollUntil(function(k){ var ts=(k.repair&&k.repair.ts)||''; return !(k.repair_running||[]).length && ts && ts!==oldTs; }, function(){
+      b.disabled=false; b.textContent='重传不一致文件'; loadCompare(); refresh();
+    }, 3600000);
   }).catch(function(){ b.disabled=false; b.textContent='重传不一致文件'; });
 };
 $('btnCompare').onclick=function(){
@@ -1566,7 +1666,7 @@ function followLatestLog(){
 refresh().then(followLatestLog).then(loadLog);
 setInterval(refresh,12000);
 setInterval(function(){
-  fetch('api/progress').then(function(r){return r.json()}).then(function(j){
+  fetch(apiUrl('api/progress')).then(function(r){return r.json()}).then(function(j){
     S.running=j.running; S.cookie=j.cookie; S.progress=j.progress;
     renderProgress(S.progress||{});
     $('stateText').textContent=j.running?'同步中':'空闲';

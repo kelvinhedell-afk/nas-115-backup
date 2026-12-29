@@ -15,9 +15,12 @@ def main(app="web"):
     uid = ((tok.get("data") or {}).get("uid")) if tok.get("state") else None
     if not uid:
         print("token failed:", str(tok)[:200], flush=True); return
+    os.makedirs(os.path.dirname(QR), exist_ok=True)
     img = P115Client.login_qrcode(tok, app=app)
-    with open(QR, "wb") as f:
+    qtmp = QR + ".tmp." + str(os.getpid())
+    with open(qtmp, "wb") as f:
         f.write(img)
+    os.replace(qtmp, QR)
     print("QR_READY %s bytes=%d at %s" % (uid, len(img), time.strftime("%H:%M:%S")), flush=True)
     t0 = time.time()
     while time.time() - t0 < 280:
@@ -30,17 +33,22 @@ def main(app="web"):
         s = d.get("status")
         if s not in (0, None):
             print("status:", s, d.get("msg", ""), flush=True)
-        if s in (1, 2):
+        if s == 1:
+            continue
+        if s == 2:
             try:
                 res = P115Client.login_qrcode_scan_result(uid, app=app)
             except Exception as e:
                 print("result err:", str(e)[:150], flush=True); continue
             ck = ((res or {}).get("data") or {}).get("cookie")
             if ck:
+                from nasutil import atomic_write_json
                 os.makedirs(os.path.dirname(OUT), exist_ok=True)
-                with open(OUT, "w", encoding="utf-8") as f:
-                    json.dump(ck, f, ensure_ascii=False, indent=1)
-                os.chmod(OUT, 0o600)
+                atomic_write_json(OUT, ck, mode=0o600, indent=1)
+                atomic_write_json(os.path.join(os.path.dirname(OUT), "cookie_status.json"),
+                                  {"ok": True, "ts": time.time(),
+                                   "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                   "source": "qr", "msg": "扫码登录成功，已保存 Cookie"}, indent=1)
                 print("LOGIN_OK", ",".join(sorted(ck.keys())), flush=True)
                 return
             print("result:", str(res)[:200], flush=True)

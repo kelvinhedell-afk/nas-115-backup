@@ -11,10 +11,12 @@ OUT = os.path.join(ROOT, "state", "115_cookies.json")
 QR = os.path.join(ROOT, "state", "115_qr.png")
 
 def save(cookies):
+    from nasutil import atomic_write_json
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    with open(OUT, "w", encoding="utf-8") as f:
-        json.dump(cookies, f, ensure_ascii=False, indent=1)
-    os.chmod(OUT, 0o600)
+    atomic_write_json(OUT, cookies, mode=0o600, indent=1)
+    atomic_write_json(os.path.join(os.path.dirname(OUT), "cookie_status.json"),
+                      {"ok": True, "ts": time.time(), "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                       "source": "qr", "msg": "扫码登录成功，已保存 Cookie"}, indent=1)
 
 def new_qr(app):
     tok = P115Client.login_qrcode_token(app=app)
@@ -50,7 +52,10 @@ def main(app):
             s = d.get("status")
             if s not in (0, None):
                 print("scan status:", s, d.get("msg", ""), flush=True)
-            if s in (1, 2):
+            if s == 1:
+                # 已扫码但未在手机上确认：绝不能此时调 scan_result（必失败）
+                continue
+            if s == 2:
                 try:
                     res = P115Client.login_qrcode_scan_result(uid, app=app)
                 except Exception as e:
@@ -62,6 +67,9 @@ def main(app):
                     print("LOGIN_OK", ",".join(sorted(ck.keys())), flush=True)
                     return
                 print("result:", str(res)[:200], flush=True)
+            elif s in (-1, 3, -2):
+                print("qr invalid/expired status=%s" % s, flush=True)
+                break
     print("timeout", flush=True)
 
 if __name__ == "__main__":

@@ -12,17 +12,17 @@
 ## 一键安装（约 3 分钟）
 
 **方式 1 · 飞牛安装包（不碰命令行）**
-[Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载最新 «BT»nas2-115-*.fpk«BT»
+[Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载最新 `nas2-115-*.fpk`
 → 飞牛桌面 → 应用中心 → 右上角「手动安装」→ 选它。包内自带 Python 与依赖，不联网。
 
 **方式 2 · 一条命令（源码部署，任意 Debian 系）**
-«F»bash
+```bash
 git clone https://github.com/kelvinhedell-afk/nas-115-backup.git
 cd nas-115-backup
 sudo bash bootstrap.sh      # 装依赖 → 建服务 → 写定时 → 健康检查 → 打印地址和密码
-«F»
+```
 重复执行同一条命令就是**升级**（幂等，不覆盖你已有配置）。
-只想先看看这台机器行不行：«BT»sudo bash bootstrap.sh --check«BT»（只读）。
+只想先看看这台机器行不行：`sudo bash bootstrap.sh --check`（只读）。
 
 **方式 3 · 把仓库丢给你的 AI 智能体**
 Claude Code / Codex / Cursor / DSH 之类，把仓库链接给它并说：
@@ -33,7 +33,7 @@ Claude Code / Codex / Cursor / DSH 之类，把仓库链接给它并说：
 5 条验收标准 → 常见失败对照表（含本机 DNS 被劫持、115 风控 405、端口被占、没有 Python 3.12 等）。
 它的「已知坑」全部来自这个项目的真实故障，不是泛泛而谈。
 
-装完打开 «BT»http://<NAS-IP>:8899«BT»（账号 «BT»admin«BT»，密码脚本会打印），**只剩两件事要人做**：
+装完打开 `http://<NAS-IP>:8899`（账号 `admin`，密码脚本会打印），**只剩两件事要人做**：
 ① 「备份」页扫码登录 115；② 选要备份哪些目录。之后每天 01:10 自动跑。
 
 ---
@@ -53,14 +53,25 @@ Claude Code / Codex / Cursor / DSH 之类，把仓库链接给它并说：
 
 | 项 | 数量 |
 | --- | --- |
-| Python 代码 | 4,996 行 / 23 个模块 |
-| 前端 | 1,365 行（单文件，无框架、无构建） |
-| HTTP 接口 | 33 个 |
-| 离线测试 | 52 条 Python 用例 + 6 条 UI 断言（不需要真 115 账号） |
+| Python 代码 | 10,159 行 / 25 个模块 |
+| 前端 | 1,688 行（单文件，无框架、无构建） |
+| HTTP 接口 | 36 个 |
+| 离线测试 | 97 条 Python 用例 + 23 条 UI 断言（不需要真 115 账号） |
 | 人类编写代码 | **0 行** |
 
 里面也如实写了 AI 翻过的车：CD2「上传成功」其实是幻觉、22 字节的空归档、备份把自己备份成 88 GB、大文件必断在 64 MB、用子串判进程导致误杀……以及为什么最后能跑通。
 → **[docs/AI-DEVELOPED.md](docs/AI-DEVELOPED.md)：这个项目是怎么写出来的**
+
+---
+
+## v1.4.0 更新（全项目压力测试与修复）
+
+- **界面**：修复「首页是概览、左侧菜单概览却排第二」——菜单顺序、高亮、页面标题与 URL hash 完全一致，刷新和前进/后退不再跳页；全站动态文本做 HTML 转义（文件名/日志/告警里的特殊字符不会再破坏页面或注入脚本）；清掉硬编码的假计划时间、假「已推送」状态。
+- **同步与核对**：分页四重保护；405/429 风控快速失败并进入冷却；同尺寸改内容的文件按 SHA1 重传；115 返回文件 SHA1 时按内容比对，否则按大小；核对不再复用过期快照，缺失/不一致明细截断会明确标注、不再给出错误结论；坏清单直接拒绝比对，避免误报大批文件被删。
+- **快照镜像**：大包上传支持跨晚断点续传（115 分片），本地已打好的包可复用不重打；增量包与清单的排除规则一一对应；清理规则无条件保护当前基线/增量链。
+- **恢复**：路径穿越防护、类型/权限/软链校验、只叠加同卷且晚于基线的增量；恢复演练临时目录不再落到系统盘公共目录。
+- **告警与运维**：PushPlus 限流调度修复（突发不再被平台静默丢弃）；补齐系统备份周定时（周日 04:30）；四条 cron 缺失/漂移由自检自动补齐；备份进程检测统一按脚本名精确匹配。
+- **安全**：Web 空密码拒绝访问；保存配置纯 Python 解析不再 `bash source`（防命令注入）；恢复的 apply 模式需显式确认；敏感接口限制请求体大小与跨站来源。
 
 ---
 
@@ -113,7 +124,7 @@ cron */15   selfcheck.py    ──► 18 项自检 + 自愈 + 写活动流
 
 不想碰命令行就用这个：安装包自带 Python 3.12 与全部依赖，装完点桌面图标即用。
 
-1. 到 [Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载 `nas2-115-1.3.4.fpk`
+1. 到 [Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载 `nas2-115-1.4.0.fpk`
 2. 飞牛桌面 → **应用中心** → 右上角「**手动安装**」→ 选择这个 .fpk → 安装
 3. 装完桌面出现「**115 自动备份**」图标，点进去用 `admin` 登录
 4. **初始密码**：安装日志里会打印；也可以在 SSH 里看
@@ -134,15 +145,15 @@ cron */15   selfcheck.py    ──► 18 项自检 + 自愈 + 写活动流
 
 ## 手动部署（不想用脚本）
 
-«F»bash
+```bash
 git clone https://github.com/kelvinhedell-afk/nas-115-backup.git /opt/nas2-115
 cd /opt/nas2-115
 python3.12 -m venv .venv && ./.venv/bin/pip install -r requirements.txt
 cp config.example.env config.env && $EDITOR config.env      # 至少改 SOURCE_DIRS
 sudo bash bootstrap.sh                                     # 建服务、写定时、健康检查
-«F»
+```
 
-«BT»bootstrap.sh«BT» 已覆盖旧文档里的 «BT»install-web.sh«BT» 全部步骤（那个文件名现在只是转发）。
+`bootstrap.sh` 已覆盖旧文档里的 `install-web.sh` 全部步骤（那个文件名现在只是转发）。
 逐步手搓也行，见 [docs/INSTALL.md](docs/INSTALL.md)。
 
 

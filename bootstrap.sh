@@ -19,6 +19,29 @@ CHECK_ONLY=0
 JSON=0
 UNIT=/etc/systemd/system/nas2-115-web.service
 
+# 精确匹配本目录 app.py 的 PID（绝不按命令行子串误杀编辑器或参数含路径的进程）
+our_app_pids() {
+  python3 - "$DIR/app.py" <<'PYEOF'
+import os, sys
+target = os.path.realpath(sys.argv[1])
+me = os.getpid()
+for d in os.listdir("/proc"):
+    if not d.isdigit() or int(d) == me:
+        continue
+    try:
+        raw = open("/proc/" + d + "/cmdline", "rb").read().split(b"\x00")
+    except Exception:
+        continue
+    args = [x.decode("utf-8", "replace") for x in raw if x]
+    if len(args) >= 2 and os.path.basename(args[0]).startswith("python") and os.path.basename(args[1]) == "app.py":
+        try:
+            if os.path.realpath(args[1]) == target:
+                print(d)
+        except Exception:
+            pass
+PYEOF
+}
+
 die()  { echo "X $*" >&2; exit 1; }
 info() { echo "- $*"; }
 ok()   { echo "OK $*"; }
@@ -53,7 +76,7 @@ if [ "$UNINSTALL" = "1" ]; then
   systemctl disable nas2-115-web 2>/dev/null
   rm -f "$UNIT"
   systemctl daemon-reload 2>/dev/null
-  pkill -f "$DIR/app.py" 2>/dev/null
+  for _p in $(our_app_pids); do kill "$_p" 2>/dev/null || true; done
   ok "已卸载服务。数据仍在：$DIR（config.env / state / logs）"
   echo "  彻底删除：rm -rf $DIR"
   echo "  重新安装：sudo bash $0"
@@ -65,7 +88,7 @@ mkdir -p "$DIR" || die "无法创建 $DIR"
 if [ "$DIR" != "$SRC" ]; then
   info "复制程序到 $DIR"
   tar -C "$SRC" --exclude=.git --exclude=.venv --exclude=state --exclude=logs \
-      --exclude=build -cf - . | tar -C "$DIR" -xf - || die "复制失败"
+      --exclude=build --exclude=data --exclude=__pycache__ --exclude='*.fpk' -cf - . | tar -C "$DIR" -xf - || die "复制失败"
 fi
 cd "$DIR" || die "进不去 $DIR"
 [ -f app.py ] || die "$DIR 里没有 app.py，--dir 指向了错误目录"
@@ -133,7 +156,7 @@ WPASS=$("$VPY" -c "import json;print(json.load(open('web.conf')).get('pass',''))
 
 if [ "$NO_START" = "0" ]; then
   OCC=$(ss -ltn 2>/dev/null | awk -v p=":$PORT_NOW" '$4 ~ p"$" {print $4}' | head -1)
-  if [ -n "$OCC" ] && ! pgrep -af "$DIR/app.py" >/dev/null 2>&1; then
+  if [ -n "$OCC" ] && [ -z "$(our_app_pids)" ]; then
     die "端口 $PORT_NOW 已被其它程序占用（$OCC）。换端口：sudo bash $0 --port 8900"
   fi
 fi
@@ -168,7 +191,7 @@ UNITEOF
     ok "systemd 服务已启动：nas2-115-web"
   else
     warn "没有 systemd，用 nohup 后台启动（重启机器后需再跑一次本脚本）"
-    pkill -f "$DIR/app.py" 2>/dev/null; sleep 1
+    for _p in $(our_app_pids); do kill "$_p" 2>/dev/null || true; done; sleep 1
     nohup "$VPY" "$DIR/app.py" >> "$DIR/logs/web.out" 2>&1 &
   fi
 
@@ -193,8 +216,8 @@ if [ "$NO_START" = "0" ]; then
   fi
   "$VPY" selfcheck.py >/dev/null 2>&1
   ME=$(grep -l "$DIR" /etc/cron.d/nas2-115* 2>/dev/null | wc -l)
-  if [ "$ME" -ge 3 ]; then
-    ok "定时任务已就绪：主同步 + 增量镜像 + 每 15 分钟自检（$ME 条）"
+  if [ "$ME" -ge 4 ]; then
+    ok "定时任务已就绪：主同步 + 增量镜像 + 每 15 分钟自检 + 系统备份（$ME 条）"
   else
     warn "定时任务只认到 $ME 条指向本目录（可能当前身份写不了 /etc/cron.d）"
     echo "  稍后在网页「运行中心」点「立即自检」，或 sudo $VPY $DIR/selfcheck.py"

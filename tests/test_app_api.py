@@ -99,13 +99,11 @@ class ApiCase(unittest.TestCase):
         st, _ = self.req("GET", "/api/state", headers=self.auth(pw="nope"))
         self.assertEqual(st, 401)
 
-    def test_empty_password_opens_everything(self):
-        """KNOWN DEFECT：web.conf 读失败或 pass 为空时，_auth_ok() 直接放行；
-        root 常驻 + 8899 全网卡监听 → 等同于无认证。"""
+    def test_empty_password_rejected(self):
+        """安全基线：web.conf 读失败或 pass 为空时必须拒绝访问（fail-closed 401），绝不无认证放行。"""
         self.write_web({"port": 0, "user": "admin", "pass": ""})
         st, j = self.req("GET", "/api/state")
-        self.assertEqual(st, 200, "当前实现：没有密码就完全放行")
-        self.assertIn("is_root", j)
+        self.assertEqual(st, 401, "密码为空也必须返回 401，绝不裸奔")
 
     # ---------- 路径穿越 ----------
     def test_log_endpoint_rejects_traversal(self):

@@ -17,21 +17,42 @@ LEVELS = {"debug": 10, "info": 20, "notice": 25, "warn": 30, "error": 40, "criti
 CN = {"debug": "调试", "info": "信息", "notice": "提醒", "warn": "警告", "error": "错误", "critical": "严重"}
 
 # 关键字判级。顺序从重到轻，命中即返回。
+# 注意：不能裸子串匹配——「1405 个文件」不能命中 405，「时间窗口正常」不能命中窗口。
 _RULES = [
-    ("critical", ("数据损坏", "磁盘已满", "no space left", "恢复失败", "整卷", "全部失败")),
-    ("error", ("风控", "405", "上传失败", "校验失败", "登录失效", "cookie 无效", "cookie 失效",
-               "traceback", "无法连接", "认证失败", "abort", "中止", "重传失败", "核对失败")),
-    ("warn", ("停止", "跳过", "超时", "不一致", "缺失", "配额", "窗口", "重试", "未完成",
-              "冷却", "告警", "失败", "异常", "过期", "空间不足", "已达")),
+    ("critical", ("数据损坏", "磁盘已满", "no space left", "恢复失败", "整卷回滚失败", "全部失败")),
+    ("error", ("风控", "上传失败", "校验失败", "登录失效", "cookie 无效", "cookie 失效",
+               "traceback", "无法连接", "认证失败", "重传失败", "核对失败")),
+    ("warn", ("本轮停止", "跳过", "超时", "不一致", "缺失", "配额", "不在上传时间窗",
+              "重试", "未完成", "冷却", "告警", "失败", "异常", "过期", "空间不足", "已达")),
+]
+_RE_HTTP_CODE = re.compile(r"(?<!\d)(405|429)(?!\d)")
+_RE_ABORT = re.compile(r"(?<![a-z])abort(?:ed)?(?![a-z])", re.I)
+# 明确表达「没有发生坏事」的正常统计短语：判级前先抹掉，避免「失败 0 次」被判成告警。
+_ZERO_OK_PATTERNS = [
+    re.compile(p, re.I) for p in (
+        r"失败\s*[率数次数]?\s*[:：=为]?\s*0(?!\d)",
+        r"0\s*(?:个|条|次|项)?\s*(?:失败|错误|异常|不一致|缺失|跳过|警告|告警)",
+        r"(?:不一致|缺失|错误|异常|跳过|警告|告警)\s*[:：=]?\s*0(?!\d)",
+        r"0\s+(?:failed|errors?|warnings?)(?![a-z])",
+        r"(?:failed|errors?|warnings?)\s*[:=]\s*0(?!\d)",
+        r"无失败|无异常|无错误|没有失败|未失败",
+    )
 ]
 
 
 def classify(msg):
-    s = str(msg).lower()
+    s = str(msg)
+    for pat in _ZERO_OK_PATTERNS:
+        s = pat.sub(" ", s)
+    low = s.lower()
     for lv, words in _RULES:
         for w in words:
-            if w.lower() in s:
+            if w.lower() in low:
                 return lv
+    if _RE_HTTP_CODE.search(s):
+        return "error"
+    if _RE_ABORT.search(s):
+        return "error"
     return "info"
 
 

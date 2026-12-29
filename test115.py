@@ -6,8 +6,10 @@ sys.path.insert(0, ROOT)
 import doh
 doh.install()
 from p115client import P115Client
+ck_path = os.environ.get("COOKIE_FILE") or os.path.join(ROOT, "state", "115_cookies.json")
 try:
-    ck = json.load(open(os.path.join(ROOT, "state", "115_cookies.json"), encoding="utf-8"))
+    with open(ck_path, encoding="utf-8") as f:
+        ck = json.load(f)
 except Exception:
     print(json.dumps({"ok": False, "msg": "还没有保存过 115 Cookie"})); raise SystemExit
 try:

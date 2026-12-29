@@ -1,451 +1,1017 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""快照全量镜像（方案 C'）：tar(排除 fnOS 私有 trim_acl) → zstd → 115，上传后自动校验。
+"""快照镜像（全量基线 + 增量链）打包上传 115，严格窗口/限速/风控，上传后尺寸+SHA1 复核。
+
+不变量：
+1. 打包 tar 与 manifest 使用完全相同的排除规则（snapshot_incr.TAR_EXCLUDES 与 is_skipped 一一对应，均锚定卷根）。
+2. 清单比对使用 sqlite 磁盘临时库（diff_manifest_files），内存占用 O(1)，620 万条也不会 OOM。
+3. 任何异常/SIGKILL 前都先写 STATE 运行中状态（带 pid 与 started_epoch），失败写 stage=error 等真实终态，绝不把陈旧 done 留成假成功。
+4. 只有所有目标文件上传成功且远端尺寸/SHA1 复核一致后才 verified=True 并更新 snap_chain.json；失败绝不污染链。
+5. 新全量基线登记为 chain base 时，increments 重置为 []（旧基线的增量不能叠到新基线上）。
+6. 本地归档清理只删 WORK 内非软链、已确认上传云端或已过保留期的旧产物，绝不删链上唯一副本。
 
 用法：
-  python snapshot_image.py --vol root            # 打包+上传（窗口外会等到窗口内再传）
-  python snapshot_image.py --vol root --pack-only
+  python snapshot_image.py --vol root --incremental    # 增量（无基线自动转全量）
+  python snapshot_image.py --vol root                  # 全量基线
+  python snapshot_image.py --vol root --pack-only      # 只打包上传（等价全量）
+  python snapshot_image.py --vol root --manifest-only  # 只生成并上传当前快照清单
+  python snapshot_image.py --vol root --upload-only    # 重传 STATE 里记录的归档
 """
-import argparse, hashlib, json, os, subprocess, sys, time, datetime
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT_DIR)
-import doh
-doh.install()
-from p115client import P115Client
-from sync_direct import Api, Blocked, cfg, target_parts, CK, log
-from governor import Governor
+import doh  # noqa: E402
+doh.install()  # noqa: E402
+from p115client import P115Client  # noqa: E402
+from sync_direct import Api, Blocked, cfg, target_parts, CK, set_blocked, blocked_left, sha1_file, _err_risk, _resp_risk  # noqa: E402
+from governor import Governor  # noqa: E402
+import activity as act  # noqa: E402
+import manifest  # noqa: E402
+import nasutil  # noqa: E402
+import snapshot_incr as inc  # noqa: E402
 
-def _act(action, msg="", lv="info"):
+STATE_DIR = os.path.join(ROOT_DIR, "state")
+STATE = os.path.join(STATE_DIR, "snapshot_image.json")
+WORK = os.environ.get("SNAP_WORK") or os.path.join(STATE_DIR, "snapshots")
+SNAP = os.environ.get("SNAP_ROOT", "/vol1/@snapshot")
+LOGS = os.path.join(ROOT_DIR, "logs")
+SUB = "系统快照"
+BUSY = os.path.join(STATE_DIR, "upload_busy")
+LOCK_FILE = os.path.join(STATE_DIR, ".snapshot_image.lock")
+
+_API_CACHE = {}
+_STOP_NAME = "stop_snapshot_image"
+_CHUNK = 1 << 20
+
+
+def _act(action, msg="", lv="info", notify=None):
     try:
-        import activity
-        activity.emit("image", action, msg, lv)
+        if notify is None:
+            act.emit("image", action, msg, lv)
+        else:
+            act.emit("image", action, msg, lv, notify=notify)
+    except TypeError:
+        try:
+            act.emit("image", action, msg, lv)
+        except Exception:
+            pass
     except Exception:
         pass
 
 
-STATE = os.path.join(ROOT_DIR, "state", "snapshot_image.json")
-WORK = os.path.join(ROOT_DIR, "state", "snapshots")
-SNAP = "/vol1/@snapshot"
-SUB = "系统快照"
-# 打包时排除：备份程序自己的产物（否则会把自己的归档再打进去，越滚越大）、
-# 恢复暂存目录、fnOS 自带的系统备份区（与 @appconf 重复）、纯缓存
-EXCLUDES = [
-    "./@appshare/fn-deepseek-harness/自动备份网盘/state",
-    "./@appshare/fn-deepseek-harness/自动备份网盘/logs",
-    "./@restore-*",
-    "./_sysbackup",
-    "./thumb",
-    "./mediasrv.transcode",
-    "./.cache",
-    "./tmp",
-]
+def _log(msg, lv="info"):
+    now = datetime.datetime.now()
+    line = "[%s] [%s] %s" % (now.strftime("%H:%M:%S"), logkit_label(lv), msg)
+    print(line, flush=True)
+    try:
+        os.makedirs(LOGS, exist_ok=True)
+        p = os.path.join(LOGS, "image-%s.log" % now.strftime("%Y%m%d"))
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(now.strftime("%Y-%m-%d ") + line + "\n")
+    except Exception:
+        pass
+
+
+def logkit_label(lv):
+    return {"debug": "调试", "info": "信息", "notice": "提醒", "warn": "警告", "error": "错误", "critical": "严重"}.get(lv, "信息")
+
+
+def _load_state():
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
 
 
 def save(st):
-    tmp = STATE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, STATE)
+    try:
+        st["updated_epoch"] = time.time()
+        nasutil.atomic_write_json(STATE, st)
+    except Exception as e:
+        _log("写状态文件失败：%s" % e, "warn")
 
 
-def sha256_file(p, limit=None):
+def _patch_state(**kw):
+    st = _load_state()
+    st.update(kw)
+    save(st)
+    return st
+
+
+def sha256_file(p):
     h = hashlib.sha256()
-    n = 0
     with open(p, "rb") as f:
         for b in iter(lambda: f.read(1 << 20), b""):
             h.update(b)
-            n += len(b)
-            if limit and n >= limit:
-                break
     return h.hexdigest()
 
 
-def pack(vol):
-    snaps = sorted(os.listdir(os.path.join(SNAP, vol)))
-    src = os.path.join(SNAP, vol, snaps[-1])
-    os.makedirs(WORK, exist_ok=True)
-    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M")
-    out = os.path.join(WORK, "snap-%s-%s.tar.zst" % (vol, ts))
-    exc = " ".join("--exclude='%s'" % e for e in EXCLUDES)
-    cmd = ("tar -C '%s' --xattrs --xattrs-exclude='system.trim_acl' --numeric-owner %s -cf - . "
-           "| zstd -3 -T0 -q -o '%s'" % (src, exc, out))
-    log("[镜像] 开始打包 %s → %s" % (src, out))
+def _fmt_ts(ts=None):
+    return datetime.datetime.fromtimestamp(ts or time.time()).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _latest_snap_dir(vol):
+    d = os.path.join(SNAP, vol)
+    if not os.path.isdir(d):
+        raise RuntimeError("快照目录不存在：%s（飞牛快照未生成或卷名不对）" % d)
+    names = []
+    for x in os.listdir(d):
+        if x.startswith("."):
+            continue
+        full = os.path.join(d, x)
+        if os.path.isdir(full):
+            names.append((x, full))
+    if not names:
+        raise RuntimeError("%s 下没有任何可用快照目录" % d)
+    names.sort(key=lambda t: t[0])
+    return names[-1]
+
+
+def _check_free_space(path, min_bytes):
+    real = os.path.realpath(path)
+    os.makedirs(real, exist_ok=True)
+    free = shutil.disk_usage(real).free
+    if free < min_bytes:
+        raise RuntimeError("本地工作盘剩余空间不足：%.1f GB（至少需要 %.1f GB），目录 %s" % (
+            free / 1073741824.0, min_bytes / 1073741824.0, real))
+
+
+def _pack_full(src, out_tar, out_man):
+    """tar(排除) | zstd 打包 + 同规则 manifest 清单。无 shell 拼接。"""
+    _check_free_space(os.path.dirname(out_tar), 2 * 1024 ** 3)
+    tmp_out = out_tar + ".part.%d" % os.getpid()
     t0 = time.time()
-    p = subprocess.run(["/bin/bash", "-c", cmd], capture_output=True, text=True, timeout=6 * 3600)
-    if p.returncode != 0:
-        raise RuntimeError("打包失败: " + (p.stderr or "")[-300:])
-    size = os.path.getsize(out)
-    log("[镜像] 打包完成 %.1f GB，用时 %.1f 分钟" % (size / 1024 ** 3, (time.time() - t0) / 60))
-    _act("镜像打包完成", "%.1f GB" % (size / 1024 ** 3))
-    import manifest
-    man = out.replace(".tar.zst", ".manifest.jsonl.zst")
-    n = manifest.build(man, [(src, "")])
-    log("[镜像] 清单 %d 条 → %s（%.1f MB）" % (n, os.path.basename(man), os.path.getsize(man) / 1048576))
-    return src, out, size, snaps[-1], man
-
-
-def upload(path, name, vol, cfgd):
-    api = Api(json.load(open(CK, encoding="utf-8")))
-    client = P115Client(cookies=json.load(open(CK, encoding="utf-8")))
-    base = target_parts(cfgd["TARGET_ROOT"]) + [SUB, vol]
-    pid = 0
-    for seg in base:
-        found = None
-        for it in api.items(pid):
-            if it["n"] == seg and it.get("cid"):
-                found = int(it["cid"]); break
-        pid = found if found else api.mkdir(pid, seg)
-    # 必须分片；partsize=0 会走单请求，大文件必被服务端中断（实测 64MB 分片最快）
-    kw = {"partsize": 64 * 1024 * 1024}
-    if hasattr(path, "read"):
-        kw.update({"filename": name, "filesize": os.fstat(path.f.fileno()).st_size})
-    r = client.upload_file(path, pid=pid, filename=name, **kw)
-    return api, pid, (r or {}).get("state", False)
-
-
-def run_incremental(vol, c, gov, pack_only=False):
-    """相对上一次上传的状态，只打包变化文件 + 删除清单"""
-    import manifest
-    import snapshot_incr as inc
-    snaps = sorted(os.listdir(os.path.join(SNAP, vol)))
-    src = os.path.join(SNAP, vol, snaps[-1])
-    chain = inc.load_chain()
-    cur_chain = chain.get(vol) or {}
-    prev = inc.prev_manifest(vol)
-    if not prev:
-        log("[增量] 没有上一轮清单，先做一次全量基线")
-        return 3
-
-    os.makedirs(WORK, exist_ok=True)
-    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M")
-    man = os.path.join(WORK, "snap-%s-%s.manifest.jsonl.zst" % (vol, ts))
-    t0 = time.time()
-    n = manifest.build(man, [(src, "")])
-    log("[增量] 当前清单 %d 条（%.1f 分钟）" % (n, (time.time() - t0) / 60))
-
-    t1 = time.time()
-    cur = inc.read_manifest(man)
-    old = inc.read_manifest(prev)
-    changed, deleted = inc.diff(old, cur)
-    log("[增量] 变化 %d 个、删除 %d 个（比对 %.1f 分钟）" % (
-        len(changed), len(deleted), (time.time() - t1) / 60))
-    if not changed and not deleted:
-        log("[增量] 与上次完全一致，无需上传")
-        st = {"vol": vol, "stage": "done", "incremental": True, "changed": 0, "deleted": 0,
-              "finished": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-        save(st)
-        return 0
-
-    out = os.path.join(WORK, "snap-%s-%s.inc.tar.zst" % (vol, ts))
-    size, secs = inc.pack_incremental(src, changed, out)
-    log("[增量] 打包完成 %.1f MB（%d 个文件，%.1f 秒）" % (size / 1048576, len(changed), secs))
-
-    meta = {"vol": vol, "ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "base": cur_chain.get("base"), "snapshot": snaps[-1],
-            "changed": len(changed), "deleted": len(deleted),
-            "deleted_paths": deleted[:20000], "archive": os.path.basename(out)}
-    meta_path = out.replace(".tar.zst", ".delta.json.zst")
-    with open(meta_path + ".raw", "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False)
-    subprocess.run(["/bin/bash", "-c", "zstd -3 -q -f '%s.raw' -o '%s'" % (meta_path, meta_path)], check=True)
-    os.remove(meta_path + ".raw")
-
-    if pack_only:
-        log("[增量] 仅打包模式：%s（%.1f MB）" % (os.path.basename(out), size / 1048576))
-        save({"vol": vol, "stage": "packed", "incremental": True, "archive": os.path.basename(out),
-              "size": size, "changed": len(changed), "deleted": len(deleted)})
-        return 0
-
-    # 等窗口再传（与全量同一套节流）
-    if not gov.in_window():
-        start_hm = os.environ.get("IMG_START", "03:00")
-        log("[增量] 不在上传窗口，等待 %s" % start_hm)
-        t_end = time.time() + 25 * 3600
-        while time.time() < t_end:
-            if gov.in_window() and datetime.datetime.now().strftime("%H:%M") >= start_hm:
-                break
-            time.sleep(60)
-
-    st = {"vol": vol, "stage": "uploading", "incremental": True, "archive": os.path.basename(out),
-          "size": size, "changed": len(changed), "deleted": len(deleted),
-          "upload_started": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-    save(st)
-    busy = os.path.join(ROOT_DIR, "state", "upload_busy")
+    t_err = tempfile.TemporaryFile()
+    z_err = tempfile.TemporaryFile()
+    p1 = p2 = None
     try:
-        with open(busy, "w", encoding="utf-8") as f:
-            f.write(str(os.getpid()))
+        tcmd = ["tar", "-C", src] + inc.TAR_EXCLUDES + [
+            "--xattrs", "--xattrs-exclude=system.trim_acl",
+            "--xattrs-exclude=system.posix_acl_access", "--numeric-owner",
+            "--ignore-failed-read" if os.environ.get("SNAP_IGNORE_FAILED_READ") == "1" else "--warning=no-file-changed",
+            "-cf", "-", ".",
+        ]
+        p1 = subprocess.Popen(tcmd, stdout=subprocess.PIPE, stderr=t_err)
+        p2 = subprocess.Popen(["zstd", "-3", "-T0", "-q", "-f", "-o", tmp_out],
+                              stdin=p1.stdout, stderr=z_err)
+        p1.stdout.close()
+        zrc = p2.wait()
+        trc = p1.wait()
+        if trc not in (0,) and trc != 1:
+            t_err.seek(0)
+            raise RuntimeError("tar 打包失败(rc=%s)：%s" % (trc, t_err.read().decode("utf-8", "replace")[-300:]))
+        if zrc != 0:
+            z_err.seek(0)
+            raise RuntimeError("zstd 压缩失败(rc=%s)：%s" % (zrc, z_err.read().decode("utf-8", "replace")[-300:]))
+        os.replace(tmp_out, out_tar)
     except Exception:
-        pass
-    try:
-        ok_a = upload(out, os.path.basename(out), vol, c)[2]
-        ok_m = upload(man, os.path.basename(man), vol, c)[2]
-        ok_d = upload(meta_path, os.path.basename(meta_path), vol, c)[2]
+        if p2 and p2.poll() is None:
+            p2.kill()
+        if p1 and p1.poll() is None:
+            p1.kill()
+        raise
     finally:
-        try:
-            os.remove(busy)
-        except Exception:
-            pass
-
-    ok = ok_a and ok_m and ok_d
-    rec = {"name": os.path.basename(out), "manifest": os.path.basename(man),
-           "delta": os.path.basename(meta_path),
-           "ts": meta["ts"], "changed": len(changed), "deleted": len(deleted), "size": size}
-    cur_chain.setdefault("increments", []).append(rec)
-    cur_chain["last_manifest"] = os.path.basename(man)
-    cur_chain["updated"] = meta["ts"]
-    chain[vol] = cur_chain
-    inc.save_chain(chain)
-    inc.save_manifest_copy(vol, man)
-    st.update({"stage": "done" if ok else "error", "verified": ok,
-               "finished": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
-    save(st)
-    log("[增量] 上传%s：%s（%.1f MB，%d 改 %d 删）" % (
-        "完成" if ok else "失败", os.path.basename(out), size / 1048576, len(changed), len(deleted)))
-    return 0 if ok else 5
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--vol", default="root")
-    ap.add_argument("--pack-only", action="store_true")
-    ap.add_argument("--manifest-only", action="store_true", help="只补生成并上传清单")
-    ap.add_argument("--upload-only", action="store_true", help="复用上次打包结果，只上传")
-    ap.add_argument("--incremental", action="store_true", help="只打包并上传与上次的差异")
-    a = ap.parse_args()
-    c = cfg()
-    gov = Governor(c, os.path.join(ROOT_DIR, "state", "governor.json"))
-    if a.incremental:
-        return run_incremental(a.vol, c, gov, pack_only=a.pack_only)
-
-    if a.manifest_only:
-        snaps = sorted(os.listdir(os.path.join(SNAP, a.vol)))
-        src = os.path.join(SNAP, a.vol, snaps[-1])
-        os.makedirs(WORK, exist_ok=True)
-        man = os.path.join(WORK, "snap-%s-%s.manifest.jsonl.zst" % (a.vol, datetime.datetime.now().strftime("%Y%m%d-%H%M")))
-        log("[清单] 为 %s 生成清单…" % src)
-        import manifest
-        n = manifest.build(man, [(src, "")])
-        log("[清单] %d 条，%.1f MB" % (n, os.path.getsize(man) / 1048576))
-        try:
-            api, pid, ok = upload(man, os.path.basename(man), a.vol, c)
-            log("[清单] 上传%s" % ("成功" if ok else "失败"))
-        except Blocked as e:
-            log("[清单] 115 风控，未能上传：%s" % str(e)[:80])
-            return 2
-        cur = {"vol": a.vol, "stage": "manifest_done", "manifest": man, "entries": n,
-               "manifest_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-        save(cur)
-        return 0 if ok else 5
-
-    prev = {}
-    st = {"vol": a.vol, "stage": "packing", "started": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-    if a.upload_only:
-        st = json.load(open(STATE, encoding="utf-8"))
-        prev = st
-    save(st)
-    if a.upload_only:
-        prev = json.load(open(STATE, encoding="utf-8"))
-        out = prev.get("file")
-        size = prev.get("size") or (os.path.getsize(out) if out and os.path.exists(out) else 0)
-        snapname = prev.get("snapshot") or ""
-        src = prev.get("source") or ""
-        man = prev.get("manifest")
-        if not out or not os.path.exists(out) or not size:
-            log("[镜像] 上次打包结果不存在，无法续传")
-            return 4
-        log("[镜像] 复用上次打包：%s（%.1f GB）" % (os.path.basename(out), size / 1024 ** 3))
-    else:
-        src, out, size, snapname, man = pack(a.vol)
-    sha = prev.get("sha256") if a.upload_only else None
-    if not sha:
-        log("[镜像] 计算 sha256（%.1f GB，约几分钟）…" % (size / 1024 ** 3))
-        sha = sha256_file(out)
-        log("[镜像] sha256=%s" % sha[:16])
-    st.update({"stage": "packed", "source": src, "snapshot": snapname, "file": out, "size": size, "manifest": man,
-               "sha256": sha, "packed_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
-    save(st)
-    if a.pack_only:
-        log("[镜像] 仅打包模式结束"); return 0
-
-    # 等上传窗口
-    if not gov.in_window():
-        now = datetime.datetime.now()
-        h, m = [int(x) for x in (gov.window or "01:00-06:00").split("-")[0].split(":")]
-        nxt = now.replace(hour=h, minute=m, second=0, microsecond=0)
-        if nxt <= now:
-            nxt = nxt + datetime.timedelta(days=1)
-        wait = (nxt - now).total_seconds()
-        log("[镜像] 当前不在上传窗口，等待 %.1f 小时后开始上传" % (wait / 3600))
-        st.update({"stage": "waiting_window", "upload_at": nxt.strftime("%Y-%m-%d %H:%M")})
-        save(st)
-        start_hm = os.environ.get("IMG_START", "03:00")   # 避开 01:10 的主同步，避免两条上行叠加
-        t_end = time.time() + 25 * 3600
-        last_log = 0.0
-        while time.time() < t_end:
-            if gov.in_window() and datetime.datetime.now().strftime("%H:%M") >= start_hm:
-                log("[镜像] 已到上传窗口（%s），开始上传" % datetime.datetime.now().strftime("%H:%M"))
-                break
-            now = time.time()
-            if now - last_log > 600:
-                last_log = now
-                st.update({"stage": "waiting_window", "waiting_for": start_hm,
-                           "now_in_window": gov.in_window()})
-                save(st)
-                log("[镜像] 等待中：窗口内=%s，计划 %s 开始" % (gov.in_window(), start_hm))
-            time.sleep(60)
-        if not gov.in_window():
-            log("[镜像] 等待超时，未进入上传窗口")
-            st.update({"stage": "wait_timeout"}); save(st); return 4
-
-    if not gov.wait_online(900, log):
-        st.update({"stage": "offline"}); save(st); return 3
-    # 时间窗看门狗：窗口结束后最多再给 15 分钟
-    import threading
-    we = gov.window_end()
-    while we and we < time.time():      # 若已过今日窗口末，顺延到下一个
-        we += 86400
-    if we:
-        deadline = we + 15 * 60
-        def _watch():
-            while time.time() < deadline:
-                time.sleep(20)
-            log("[镜像] 已超出上传时间窗（%s），中止本次上传，明天续传" % (gov.window or ""))
-            cur = json.load(open(STATE, encoding="utf-8"))
-            cur.update({"stage": "window_over", "at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
-            save(cur)
-            os._exit(9)
-        threading.Thread(target=_watch, daemon=True).start()
-
-    st.update({"stage": "uploading", "upload_started": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
-    save(st)
-    busy = os.path.join(ROOT_DIR, "state", "upload_busy")
-    try:
-        with open(busy, "w", encoding="utf-8") as f:
-            f.write(str(os.getpid()))
-    except Exception:
-        pass
-    name = os.path.basename(out)
-    ok = False
-    total = size or 1
-    last = [0.0]
-
-    class _Counted:
-        """按 read 字节数计进度；upload_file 支持 SupportsRead"""
-        def __init__(self, path):
-            self.f = open(path, "rb")
-            self.n = 0
-
-        def read(self, size=-1):
-            b = self.f.read(size)
-            self.n += len(b)
-            now = time.time()
-            if now - last[0] >= 2:
-                last[0] = now
-                try:
-                    cur = json.load(open(STATE, encoding="utf-8"))
-                    cur.update({"uploaded": min(self.n, total),
-                                "pct": round(self.n * 100.0 / total, 2), "uploading": True})
-                    save(cur)
-                except Exception:
-                    pass
-            return b
-
-        def seek(self, *a):
-            return self.f.seek(*a)
-
-        def tell(self):
-            return self.f.tell()
-
-        def close(self):
+        t_err.close()
+        z_err.close()
+        if os.path.exists(tmp_out):
             try:
-                self.f.close()
+                os.remove(tmp_out)
+            except OSError:
+                pass
+    size = os.path.getsize(out_tar)
+    _log("全量归档完成：%s（%.2f GB，用时 %.0f 秒）" % (os.path.basename(out_tar), size / 1073741824.0, time.time() - t0))
+    t1 = time.time()
+    n = manifest.build(out_man, [(src, "")], skip_fn=inc.is_skipped)
+    _log("全量清单完成：%s 条（用时 %.0f 秒）" % (n, time.time() - t1))
+    return size, n
+
+
+class _AbortUpload(Exception):
+    """窗口到期 / 重启时段 / 用户停止 —— 主动中止上传。"""
+
+
+def _is_abort_exc(exc):
+    cur = exc
+    seen = set()
+    while cur is not None and id(cur) not in seen:
+        if isinstance(cur, _AbortUpload):
+            return cur
+        seen.add(id(cur))
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return None
+
+
+class _Reader(object):
+    """带限速、窗口截止看门狗与配额记账的文件读包装器（支持 p115client SupportsRead / read_range）。"""
+
+    def __init__(self, path, size, gov, on_bytes=None, deadline=None, manual=False):
+        self.f = open(path, "rb")
+        self.name = path
+        self.size = size
+        self.gov = gov
+        self.rate = int(getattr(gov, "rate", 0) or 0)
+        self.manual = bool(manual)
+        self.deadline = deadline
+        self.start_t = time.monotonic()
+        self.sent = 0
+        self.counted = 0
+        self.last_ck = 0.0
+        self.on_bytes = on_bytes
+
+    def _guard(self):
+        now = time.time()
+        if not self.manual:
+            if self.deadline and now > self.deadline:
+                raise _AbortUpload("已到上传时间窗结束时间，本轮安全停止")
+            if getattr(self.gov, "window", "") and not self.gov.in_window():
+                raise _AbortUpload("已离开上传时间窗（%s），本轮停止" % self.gov.window)
+        if os.path.exists(os.path.join(STATE_DIR, _STOP_NAME)):
+            try:
+                os.remove(os.path.join(STATE_DIR, _STOP_NAME))
+            except OSError:
+                pass
+            raise _AbortUpload("收到用户停止指令，本轮安全停止")
+
+    def read(self, n=-1):
+        self._guard()
+        b = self.f.read(n)
+        if b:
+            self.sent += len(b)
+            self._account()
+        return b
+
+    def _account(self):
+        if self.gov is not None and self.sent - self.counted >= (8 << 20):
+            delta = self.sent - self.counted
+            try:
+                self.gov.add(delta)
+            except Exception:
+                pass
+            self.counted = self.sent
+        now = time.monotonic()
+        if self.rate > 0:
+            expected = self.sent / float(self.rate)
+            elapsed = now - self.start_t
+            if expected > elapsed:
+                time.sleep(min(expected - elapsed, 120.0))
+        if self.on_bytes and now - self.last_ck >= 3.0:
+            self.last_ck = now
+            try:
+                self.on_bytes(min(self.size, self.f.tell()), self.size)
             except Exception:
                 pass
 
-    src_fh = None
-    try:
-        src_fh = _Counted(out)
-        api, pid, ok = upload(src_fh, name, a.vol, c)
-        mname = os.path.basename(st.get("manifest") or "")
-        if mname and os.path.exists(st.get("manifest")):
-            upload(st["manifest"], mname, a.vol, c)
-    except Blocked as e:
-        st.update({"stage": "blocked", "err": str(e)[:120]}); save(st); return 2
-    v = None
-    for it in api.items(pid):
-        if it["n"] == name:
-            v = it; break
-    verified = bool(ok and v and int(v.get("s") or -1) == size)
-    if v and v.get("sha"):
-        local_sha1 = subprocess.run(["sha1sum", out], capture_output=True, text=True).stdout.split()[0].upper()
-        verified = verified and local_sha1 == v["sha"].upper()
-    if verified:
-        try:
-            import snapshot_incr as _inc
-            ch = _inc.load_chain()
-            c0 = ch.get(a.vol) or {}
-            c0.update({"base": name, "base_manifest": os.path.basename(st.get("manifest") or ""),
-                       "increments": c0.get("increments") or [],
-                       "updated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
-            ch[a.vol] = c0
-            _inc.save_chain(ch)
-            if st.get("manifest") and os.path.exists(st["manifest"]):
-                _inc.save_manifest_copy(a.vol, st["manifest"])
-            log("[镜像] 已登记为 %s 卷的增量基线" % a.vol)
-        except Exception as e:
-            log("[镜像] 登记基线失败：%s" % str(e)[:120])
+    def seek(self, off, whence=0):
+        r = self.f.seek(off, whence)
+        if whence == 0 and off == 0 and self.sent > 0:
+            # 重读（如 multipart 定位）不应重复计算速率起点，按文件绝对位置记账上限即可
+            self.start_t = time.monotonic()
+        return r
 
-    st.update({"stage": "done" if verified else "verify_failed", "upload_ok": ok,
-               "remote_size": int(v.get("s")) if v else None, "verified": verified,
-               "finished": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
-    save(st)
+    def tell(self):
+        return self.f.tell()
+
+    def fileno(self):
+        return self.f.fileno()
+
+    def close(self):
+        try:
+            if self.gov is not None and self.sent > self.counted:
+                self.gov.add(self.sent - self.counted)
+                self.counted = self.sent
+        except Exception:
+            pass
+        try:
+            self.f.close()
+        except Exception:
+            pass
+
+
+def _write_busy():
     try:
-        os.remove(busy)
+        nasutil.atomic_write_text(BUSY, str(os.getpid()), mode=0o644)
     except Exception:
         pass
-    log("[镜像] 上传%s：%s（%.1f GB）" % ("并校验通过" if verified else "完成但校验未通过", name, size / 1024 ** 3))
-    _act("镜像上传" + ("完成并校验通过" if verified else "完成但校验未通过"),
-         "%s %.1f GB" % (name, size / 1024 ** 3), "info" if verified else "warn")
 
-    # 让路结束：若仍在上传窗口内，把主同步接着跑完
-    if os.environ.get("RESUME_SYNC", "1") == "1" and gov.in_window():
-        running = False
-        for d in os.listdir("/proc"):
-            if not d.isdigit():
-                continue
-            try:
-                with open("/proc/" + d + "/cmdline", "rb") as f:
-                    argv = [x.decode("utf-8", "replace") for x in f.read().split(b"\0") if x]
-            except Exception:
-                continue
-            if argv and "python" in os.path.basename(argv[0]) and \
-                    any(os.path.basename(x) == "sync_direct.py" for x in argv[1:]):
-                running = True
+
+def _clear_busy():
+    try:
+        if os.path.exists(BUSY):
+            with open(BUSY, encoding="utf-8") as f:
+                txt = f.read().strip()
+            if txt == str(os.getpid()):
+                os.remove(BUSY)
+    except Exception:
+        pass
+
+
+def _remote_pid(api, vol, create=True):
+    parts = target_parts(cfg()["TARGET_ROOT"]) + [SUB, vol]
+    pid = 0
+    for seg in parts:
+        found = 0
+        for it in api.items(pid):
+            if (it.get("n") or it.get("name")) == seg and it.get("s") is None and int(it.get("cid") or 0) > 0:
+                found = int(it["cid"])
                 break
-        if not running:
+        if not found:
+            if not create:
+                return None
+            pid = api.mkdir(pid, seg)
+        else:
+            pid = found
+    return pid
+
+
+def _get_api_client():
+    if "api" not in _API_CACHE:
+        api = Api(CK)
+        _API_CACHE["api"] = api
+        _API_CACHE["client"] = api.c
+    return _API_CACHE["api"], _API_CACHE["client"]
+
+
+def _verify_remote_item(items, name, size, sha1_upper=""):
+    cands = [it for it in items if (it.get("n") or it.get("name")) == name and it.get("s") is not None]
+    if not cands:
+        return None, "远端找不到文件 %s" % name
+    best = None
+    for it in cands:
+        try:
+            rsz = int(it.get("s") or -1)
+        except Exception:
+            rsz = -1
+        if rsz != size:
+            continue
+        rsha = str(it.get("sha") or it.get("sha1") or "").upper()
+        if sha1_upper and rsha and rsha != sha1_upper.upper():
+            continue
+        best = it
+        break
+    if best is None:
+        got = [(it.get("s"), it.get("sha")) for it in cands[:3]]
+        return None, "远端同名文件尺寸/SHA1 不匹配（期望 size=%d sha1=%s，实际候选=%s）" % (size, sha1_upper[:12], got)
+    return best, ""
+
+
+def _resume_path():
+    return os.path.join(STATE_DIR, "upl_resume.json")
+
+
+def _load_resume():
+    try:
+        with open(_resume_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_resume(rec):
+    try:
+        nasutil.atomic_write_json(_resume_path(), rec)
+    except Exception:
+        pass
+
+
+def _clear_resume():
+    try:
+        if os.path.exists(_resume_path()):
+            os.remove(_resume_path())
+    except Exception:
+        pass
+
+
+def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False):
+    """上传单个文件（原生分片，支持跨轮/跨晚续传）并回读校验远端尺寸+SHA1。返回 (ok, err, remote_size, sha1)。"""
+    path = os.path.realpath(path)
+    if not os.path.isfile(path):
+        return False, "本地文件不存在：%s" % path, -1, ""
+    size = os.path.getsize(path)
+    try:
+        mtime_ns = int(os.lstat(path).st_mtime_ns)
+    except OSError as e:
+        return False, "读取本地文件信息失败：%s" % e, -1, ""
+    try:
+        local_sha1 = sha1_file(path).upper()
+    except Exception as e:
+        return False, "计算本地 SHA1 失败：%s" % e, -1, ""
+
+    api, client = _get_api_client()
+    pid = _remote_pid(api, vol, create=True)
+    if not pid:
+        return False, "定位远端目录失败", -1, local_sha1
+
+    from p115client.tool.upload import P115MultipartUpload
+
+    part_mb = int(os.environ.get("IMG_PART_MB", "32") or 32)
+    partsize = max(16, min(part_mb, 512)) * 1024 * 1024
+    t0 = time.time()
+
+    def _on_bytes(done, tot):
+        _patch_state(stage="uploading", uploading=True, current_file=name, uploaded=done,
+                     pct=round(done * 100.0 / tot, 2) if tot else 0.0,
+                     speed_bps=int(done / max(1.0, time.time() - t0)))
+
+    rec = _load_resume()
+    if not (isinstance(rec, dict) and rec.get("name") == name and rec.get("pid") == int(pid)
+            and rec.get("size") == size and rec.get("mtime_ns") == mtime_ns
+            and rec.get("partsize") == partsize and rec.get("url") and rec.get("upload_id")):
+        rec = {}
+    else:
+        _log("检测到上次未完成的分片上传，尝试续传：%s（upload_id=%s）" % (name, str(rec.get("upload_id"))[:16]))
+
+    tries = 2
+    last_err = ""
+    uploaded_ok = False
+    for attempt in range(tries):
+        if not manual and gov is not None and gov.window and not gov.in_window():
+            return False, "不在上传窗口内（%s）" % gov.window, -1, local_sha1
+        reader = None
+        try:
+            _patch_state(stage="uploading", uploading=True, current_file=name, uploaded=0, pct=0.0,
+                         upload_started=time.time(), upload_started_text=_fmt_ts())
+            u = None
+            if rec.get("url") and rec.get("upload_id"):
+                u = P115MultipartUpload(rec["url"], path, rec.get("callback") or {}, rec["upload_id"])
+            else:
+                r = P115MultipartUpload.from_path(
+                    path, pid=pid, filename=name, filesha1=local_sha1, filesize=size,
+                    user_id=getattr(client, "user_id", 0) or 0,
+                    user_key=getattr(client, "user_key", "") or "")
+                if isinstance(r, dict):
+                    if r.get("state") or r.get("reuse"):
+                        uploaded_ok = True
+                        break
+                    if _resp_risk(r):
+                        raise Blocked("上传触发 115 风控: %s" % str(r)[:100])
+                    last_err = str(r.get("msg") or r.get("error") or r)[:160]
+                    if attempt == tries - 1:
+                        return False, "115 拒绝上传：%s" % last_err, -1, local_sha1
+                    time.sleep(5)
+                    continue
+                u = r
+                rec = {"name": name, "pid": int(pid), "size": size, "mtime_ns": mtime_ns,
+                       "partsize": partsize, "url": u.url, "callback": u.callback,
+                       "upload_id": u.upload_id, "ts": _fmt_ts()}
+                _save_resume(rec)
+
+            prog = {"base": None, "sent": 0}
+
+            def _rh(n):
+                n = int(n or 0)
+                if prog["base"] is None:
+                    prog["base"] = n
+                    prog["sent"] = n
+                else:
+                    prog["sent"] += n
+                _on_bytes(min(prog["sent"], size), size)
+
+            def _opener(p, skip):
+                nonlocal reader
+                rr = _Reader(path, size, gov, on_bytes=_on_bytes, deadline=deadline, manual=manual)
+                skip = int(skip or 0)
+                if skip > 0:
+                    rr.seek(skip, 0)
+                reader = rr
+                return rr
+
+            for _part in u.iter_upload(partsize=partsize, reporthook=_rh, opener=_opener):
+                pass
+            res = u.complete()
+            if getattr(u, "succeeded", False) or (isinstance(res, dict) and res.get("state")):
+                uploaded_ok = True
+                break
+            if _resp_risk(res):
+                raise Blocked("完成分片触发 115 风控: %s" % str(res)[:100])
+            last_err = str((res or {}).get("msg") or (res or {}).get("error") or res)[:160] if isinstance(res, dict) else str(res)[:160]
+            _clear_resume()
+            rec = {}
+            if attempt == tries - 1:
+                return False, "115 完成分片失败：%s" % last_err, -1, local_sha1
+        except _AbortUpload:
+            raise
+        except Exception as e:
+            ab = _is_abort_exc(e)
+            if ab is not None:
+                raise ab
+            if isinstance(e, Blocked) or _err_risk(e):
+                raise Blocked(str(e)[:160])
+            last_err = str(e)[:160]
+            if attempt == tries - 1:
+                _clear_resume()
+                return False, "上传异常：%s" % last_err, -1, local_sha1
+        finally:
+            if reader is not None:
+                try:
+                    reader.close()
+                except Exception:
+                    pass
+        time.sleep(5)
+
+    _clear_resume()
+    if not uploaded_ok:
+        return False, "上传未成功：%s" % (last_err or "未知原因"), -1, local_sha1
+
+    # 回读远端目录复核（115 目录索引偶有数秒延迟，短重试）
+    for i in range(5):
+        items = api.items(pid)
+        best, why = _verify_remote_item(items, name, size, local_sha1)
+        if best is not None:
+            rsz = int(best.get("s"))
+            dt = max(1.0, time.time() - t0)
+            _log("复核通过：%s（%.2f GB，耗时 %.0f 秒，均速 %.1f MB/s）" % (
+                name, rsz / 1073741824.0, dt, size / dt / 1048576.0))
+            _patch_state(uploading=False, uploaded=rsz, pct=100.0, remote_size=rsz)
+            return True, "", rsz, local_sha1
+        if i < 4:
+            time.sleep(3 * (i + 1))
+    _patch_state(uploading=False)
+    return False, why, -1, local_sha1
+
+
+def _wait_window_or_quota(gov, manual=False):
+    """返回 (ok, deadline_epoch_or_None, reason_str)。窗口内才继续。"""
+    start_img = os.environ.get("IMG_START", "").strip()
+    while True:
+        if os.path.exists(os.path.join(STATE_DIR, _STOP_NAME)):
             try:
-                out = open(os.path.join(ROOT_DIR, "logs", "runner.out"), "ab")
-                subprocess.Popen([sys.executable, os.path.join(ROOT_DIR, "sync_direct.py")],
-                                 stdout=out, stderr=out, stdin=subprocess.DEVNULL,
-                                 start_new_session=True, cwd=ROOT_DIR)
-                log("[镜像] 上传窗口内，已自动续跑主同步")
+                os.remove(os.path.join(STATE_DIR, _STOP_NAME))
+            except OSError:
+                pass
+            return False, None, "收到用户停止指令"
+        if manual:
+            return True, None, ""
+        in_win = gov.in_window()
+        if in_win and start_img:
+            hm = datetime.datetime.now().strftime("%H:%M")
+            if hm < start_img:
+                in_win = False
+                why = "等待 IMG_START=%s 开始（当前 %s）" % (start_img, hm)
+        if in_win:
+            if gov.budget_left() <= 0:
+                return False, None, "已达每日上传配额"
+            we = gov.window_end()
+            # 死线设为窗口结束前 20 秒，保证分片在窗口内收尾
+            deadline = (we - 20) if we else None
+            return True, deadline, ""
+        why = ("已到每日上传配额" if gov.budget_left() <= 0 else "不在上传窗口（%s）" % (gov.window or "全天"))
+        if not in_win and start_img and datetime.datetime.now().strftime("%H:%M") < start_img:
+            why = "等待每日镜像开始时间 %s" % start_img
+        nxt = gov.next_window_text() if gov.window else "不限时间窗"
+        _patch_state(stage="waiting_window", waiting_for=why + "；" + nxt,
+                     msg=why + "；" + nxt, uploading=False)
+        _log("等待窗口：%s；%s" % (why, nxt))
+        time.sleep(30)
+
+
+def _local_cleanup(vol, chain, keep_work_dir):
+    """安全清理本地 state/snapshots 里的历史增量与已被新基线替代的旧基线（只动普通非链接文件）。"""
+    real_work = os.path.realpath(keep_work_dir)
+    if not os.path.isdir(real_work):
+        return
+    keep_names = set()
+    for v, c in (chain or {}).items():
+        if not isinstance(c, dict):
+            continue
+        for k in ("base", "base_manifest", "last_manifest"):
+            if c.get(k):
+                keep_names.add(c[k])
+        incs = c.get("increments") or []
+        # 最近 20 个增量在本地保留（方便本地演练/秒级重传），更老的本地副本在已上传云端的前提下可清
+        for r in incs[-20:]:
+            if isinstance(r, dict):
+                for k in ("name", "manifest", "delta"):
+                    if r.get(k):
+                        keep_names.add(r[k])
+    now = time.time()
+    removed = []
+    freed = 0
+    for fn in sorted(os.listdir(real_work)):
+        if not re.match(r"^snap-[A-Za-z0-9_-]+-.*\.(tar\.zst|delta\.json\.zst|manifest\.jsonl\.zst)$", fn):
+            continue
+        p = os.path.join(real_work, fn)
+        try:
+            if os.path.islink(p) or not os.path.isfile(p):
+                continue
+            age = now - os.path.getmtime(p)
+            if fn in keep_names:
+                continue
+            # 未被链保护的旧增量/旧清单（>5 天）或非当前基线的旧全量包（>7 天）
+            is_inc_like = (".inc." in fn) or fn.endswith(".delta.json.zst") or fn.endswith(".manifest.jsonl.zst")
+            cur_base = (chain.get(vol) or {}).get("base")
+            is_old_base = fn.endswith(".tar.zst") and ".inc." not in fn and fn != cur_base
+            should = (is_inc_like and age > 5 * 86400) or (is_old_base and age > 7 * 86400 and fn != cur_base)
+            if should:
+                sz = os.path.getsize(p)
+                os.remove(p)
+                freed += sz
+                removed.append(fn)
+        except OSError:
+            continue
+    if removed:
+        _log("清理本地旧快照产物 %d 个，释放 %.2f GB（云端已验证副本保留）" % (len(removed), freed / 1073741824.0))
+
+
+def _register_new_base(vol, name, man_name):
+    chain = inc.load_chain()
+    old = chain.get(vol) or {}
+    # 旧链备份到独立 key 供追溯（下划线前缀不会被 restore 当成卷）
+    if old.get("base"):
+        bak = chain.setdefault("_old_chains_" + vol, [])
+        if isinstance(bak, list):
+            bak.append({"base": old.get("base"), "increments": len(old.get("increments") or []),
+                        "archived_at": _fmt_ts()})
+            chain["_old_chains_" + vol] = bak[-5:]
+    chain[vol] = {
+        "base": name,
+        "base_manifest": man_name,
+        "increments": [],
+        "updated": _fmt_ts(),
+        "last_manifest": man_name,
+    }
+    inc.save_chain(chain)
+    return chain
+
+
+def run_full(a, c, gov):
+    vol = a.vol
+    os.makedirs(WORK, exist_ok=True)
+    snap_name, src = _latest_snap_dir(vol)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    base_name = "snap-%s-%s.tar.zst" % (vol, stamp)
+    man_name = "snap-%s-%s.manifest.jsonl.zst" % (vol, stamp)
+    out = os.path.join(WORK, base_name)
+    man = os.path.join(WORK, man_name)
+    now_s = time.time()
+    reused = False
+    st_prev = _load_state()
+    if (st_prev.get("vol") == vol and st_prev.get("incremental") is False
+            and st_prev.get("stage") in ("packed", "uploading", "window_over", "verify_failed")):
+        ra = os.path.basename(str(st_prev.get("archive") or st_prev.get("file") or ""))
+        rm = os.path.basename(str(st_prev.get("manifest") or ""))
+        rp = os.path.join(WORK, ra) if ra else ""
+        mp = os.path.join(WORK, rm) if rm else ""
+        if ra and rm and os.path.isfile(rp) and os.path.isfile(mp) and os.path.getsize(rp) > 0 and os.path.getsize(mp) > 0:
+            base_name, man_name = ra, rm
+            out, man = rp, mp
+            reused = True
+            _log("复用上次已打包的基线归档（%s，跳过重新打包）" % base_name)
+    if reused:
+        size = int(st_prev.get("size") or os.path.getsize(out))
+        entries = int(st_prev.get("entries") or 0)
+        _patch_state(stage="packed", vol=vol, incremental=False,
+                     snapshot=st_prev.get("snapshot") or snap_name,
+                     archive=base_name, file=base_name, manifest=man_name,
+                     size=size, entries=entries, verified=False, err=None,
+                     msg="复用已打包产物，准备上传", waiting_for=None,
+                     started=st_prev.get("started") or now_s,
+                     started_text=st_prev.get("started_text") or _fmt_ts(now_s),
+                     pid=os.getpid(), uploading=False)
+    else:
+        _patch_state(stage="packing", vol=vol, incremental=False, snapshot=snap_name,
+                     archive=base_name, file=base_name, manifest=man_name,
+                     verified=False, err=None, msg=None, waiting_for=None,
+                     started=now_s, started_text=_fmt_ts(now_s), pid=os.getpid(), uploading=False)
+        size, entries = _pack_full(src, out, man)
+        _patch_state(stage="packed", size=size, entries=entries, manifest_at=time.time(),
+                     manifest_finished=_fmt_ts(), msg="打包完成，准备上传")
+    if a.pack_only and os.environ.get("SNAP_PACK_LOCAL_ONLY") == "1":
+        _patch_state(stage="packed", msg="仅打包完成（未上传）", finished=_fmt_ts(), finished_epoch=time.time())
+        return 0
+
+    manual = bool(gov.manual or a.manual or os.environ.get("NAS2115_MANUAL") == "1")
+    ok_w, deadline, why = _wait_window_or_quota(gov, manual=manual)
+    if not ok_w:
+        _patch_state(stage="window_over", uploading=False, finished=_fmt_ts(), finished_epoch=time.time(),
+                     msg=why or "不在上传窗口/配额已用完", err=why)
+        _act("镜像上传暂缓", why or "不在上传窗口", "info", notify=False)
+        return 4
+    _write_busy()
+    try:
+        _patch_state(stage="uploading", uploading=True, upload_started=time.time(), upload_started_text=_fmt_ts(), msg="正在上传归档")
+        ok_a, err_a, rsz_a, _sha_a = upload(out, base_name, vol, c, gov, deadline=deadline, manual=manual)
+        if not ok_a:
+            stg = "window_over" if "窗口" in err_a else "verify_failed"
+            _patch_state(stage=stg, uploading=False, verified=False, err=err_a, msg=err_a,
+                         finished=_fmt_ts(), finished_epoch=time.time())
+            _act("快照镜像上传失败", "%s：%s" % (base_name, err_a), "warn")
+            return 4 if stg == "window_over" else 5
+        _patch_state(stage="uploading", msg="正在上传清单")
+        ok_m, err_m, _rsz_m, _sha_m = upload(man, man_name, vol, c, gov, deadline=deadline, manual=manual)
+        if not ok_m:
+            stg = "window_over" if "窗口" in err_m else "verify_failed"
+            _patch_state(stage=stg, uploading=False, verified=False, err=err_m, msg=err_m,
+                         finished=_fmt_ts(), finished_epoch=time.time())
+            _act("快照清单上传失败", "%s：%s" % (man_name, err_m), "warn")
+            return 4 if stg == "window_over" else 5
+
+        _register_new_base(vol, base_name, man_name)
+        inc.save_manifest_copy(vol, man)
+        done_ts = _fmt_ts()
+        _patch_state(stage="done", uploading=False, verified=True, err=None,
+                     size=size, remote_size=rsz_a, finished=done_ts, finished_epoch=time.time(),
+                     msg="基线镜像与清单已上传并复核一致", manifest_at=time.time())
+        _act("快照基线镜像完成", "%s：%.2f GB，清单 %d 条，已复核" % (vol, size / 1073741824.0, entries), "info", notify=False)
+        return 0
+    except Blocked as e:
+        set_blocked(int(os.environ.get("COOLDOWN_MIN", "120") or 120))
+        _patch_state(stage="blocked", uploading=False, verified=False, err="115 风控：%s" % str(e)[:120],
+                     finished=_fmt_ts(), finished_epoch=time.time())
+        _act("镜像上传触发 115 风控", str(e)[:140], "warn")
+        return 2
+    except _AbortUpload as e:
+        _patch_state(stage="window_over", uploading=False, verified=False, err=str(e), msg=str(e),
+                     finished=_fmt_ts(), finished_epoch=time.time())
+        return 4
+    except Exception as e:
+        import traceback
+        _log("全量镜像异常：%s\n%s" % (e, traceback.format_exc()[-1200:]), "error")
+        _patch_state(stage="error", uploading=False, verified=False, err=str(e)[:240], msg=str(e)[:240],
+                     finished=_fmt_ts(), finished_epoch=time.time())
+        _act("快照基线镜像异常", str(e)[:140], "error")
+        return 1
+    finally:
+        _clear_busy()
+
+
+def run_incremental(a, c, gov):
+    vol = a.vol
+    os.makedirs(WORK, exist_ok=True)
+    chain = inc.load_chain()
+    cur_chain = chain.get(vol) or {}
+    prev = inc.prev_manifest(vol)
+    if not prev or not os.path.isfile(prev) or not cur_chain.get("base"):
+        _log("卷 %s 尚无有效基线或上轮清单，本次自动转为全量基线" % vol)
+        _act("自动转为全量基线", "卷 %s 无可用基线/上轮清单，本轮生成全新基线" % vol, "info", notify=False)
+        return run_full(a, c, gov)
+
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    inc_base = "snap-%s-%s" % (vol, stamp)
+    inc_name = inc_base + ".inc.tar.zst"
+    delta_name = inc_base + ".delta.json.zst"
+    man_name = inc_base + ".manifest.jsonl.zst"
+    out = os.path.join(WORK, inc_name)
+    dpath = os.path.join(WORK, delta_name)
+    man = os.path.join(WORK, man_name)
+    now_s = time.time()
+    chain_sig = json.dumps(cur_chain, sort_keys=True, ensure_ascii=False, default=str)
+    reused = False
+    st_prev = _load_state()
+    if (st_prev.get("vol") == vol and st_prev.get("incremental") is True
+            and st_prev.get("stage") in ("packed", "uploading", "window_over", "verify_failed")
+            and st_prev.get("chain_sig") == chain_sig):
+        ra = os.path.basename(str(st_prev.get("archive") or st_prev.get("file") or ""))
+        rm = os.path.basename(str(st_prev.get("manifest") or ""))
+        rd = os.path.basename(str(st_prev.get("delta") or ""))
+        rp, mp, dp = os.path.join(WORK, ra), os.path.join(WORK, rm), os.path.join(WORK, rd)
+        if ra and rm and rd and all(os.path.isfile(x) and os.path.getsize(x) > 0 for x in (rp, mp, dp)):
+            inc_name, man_name, delta_name = ra, rm, rd
+            out, man, dpath = rp, mp, dp
+            reused = True
+            _log("复用上次已打包的增量产物（%s，跳过重新比对与打包）" % inc_name)
+    try:
+        if reused:
+            isize = int(st_prev.get("size") or os.path.getsize(out))
+            changed_n = int(st_prev.get("changed") or 0)
+            deleted_n = int(st_prev.get("deleted") or 0)
+            entries = int(st_prev.get("entries") or 0)
+            _patch_state(stage="packed", vol=vol, incremental=True,
+                         snapshot=st_prev.get("snapshot") or "",
+                         archive=inc_name, file=inc_name, manifest=man_name, delta=delta_name,
+                         size=isize, changed=changed_n, deleted=deleted_n, deleted_total=deleted_n,
+                         entries=entries, chain_sig=chain_sig, verified=False, err=None,
+                         msg="复用已打包增量产物，准备上传", waiting_for=None,
+                         pid=os.getpid(), uploading=False)
+        else:
+            snap_name, src = _latest_snap_dir(vol)
+            _patch_state(stage="packing", vol=vol, incremental=True, snapshot=snap_name,
+                         archive=inc_name, file=inc_name, manifest=man_name, delta=delta_name,
+                         verified=False, err=None, msg="正在生成增量清单", waiting_for=None,
+                         started=now_s, started_text=_fmt_ts(now_s), pid=os.getpid(), uploading=False)
+            _check_free_space(WORK, 4 * 1024 ** 3)
+            t0 = time.time()
+            entries = manifest.build(man, [(src, "")], skip_fn=inc.is_skipped)
+            _patch_state(manifest_at=time.time(), manifest_finished=_fmt_ts(), entries=entries,
+                         msg="清单已生成，正在比对差异")
+            _log("当前清单 %d 条（%.1f 分钟），开始磁盘流式比对" % (entries, (time.time() - t0) / 60.0))
+            changed, deleted = inc.diff_manifest_files(prev, man, work_dir=os.path.realpath(WORK))
+            _log("差异比对完成：变更/新增 %d 个，删除 %d 个（用时 %.1f 秒）" % (len(changed), len(deleted), time.time() - t0))
+            _patch_state(changed=len(changed), deleted=len(deleted), deleted_total=len(deleted))
+
+            if not changed and not deleted:
+                inc.save_manifest_copy(vol, man)
+                cur_chain["last_manifest"] = man_name
+                cur_chain["updated"] = _fmt_ts()
+                chain[vol] = cur_chain
+                inc.save_chain(chain)
+                _patch_state(stage="done", incremental=True, uploading=False, verified=True, err=None,
+                             size=0, changed=0, deleted=0, finished=_fmt_ts(), finished_epoch=time.time(),
+                             msg="快照无变化，已更新清单基线（云端增量保持最新）")
+                _log("无文件变化，本轮跳过打包上传，清单副本已刷新")
+                return 0
+
+            t1 = time.time()
+            _patch_state(msg="正在打包增量（%d 个文件）" % len(changed))
+            isize, secs, warn_msg = inc.pack_incremental(src, changed, out)
+            if warn_msg:
+                _log("增量打包提示（部分文件在打包期间变动）：%s" % warn_msg[-200:], "warn")
+            _log("增量包完成：%.2f GB（用时 %.0f 秒）" % (isize / 1073741824.0, time.time() - t1))
+            # delta 记录：deleted_paths 存完整删除路径（restore 依赖它执行删除），另存 deleted_total
+            delta_obj = {
+                "vol": vol, "ts": _fmt_ts(), "base": cur_chain.get("base"),
+                "changed_count": len(changed), "deleted_count": len(deleted),
+                "deleted_total": len(deleted), "deleted_paths": deleted,
+                "changed_paths": changed,
+                "inc_version": 2,
+            }
+            raw_tmp = dpath + ".raw.%d" % os.getpid()
+            with open(raw_tmp, "w", encoding="utf-8") as f:
+                json.dump(delta_obj, f, ensure_ascii=False)
+            try:
+                subprocess.run(["zstd", "-q", "-f", "-o", dpath, raw_tmp], check=True, timeout=600)
+            finally:
+                if os.path.exists(raw_tmp):
+                    os.remove(raw_tmp)
+            _patch_state(stage="packed", size=isize, manifest_at=time.time(),
+                         msg="增量打包完成，准备上传", chain_sig=chain_sig)
+            changed_n, deleted_n = len(changed), len(deleted)
+
+        manual = bool(gov.manual or a.manual or os.environ.get("NAS2115_MANUAL") == "1")
+        ok_w, deadline, why = _wait_window_or_quota(gov, manual=manual)
+        if not ok_w:
+            _patch_state(stage="window_over", uploading=False, finished=_fmt_ts(), finished_epoch=time.time(),
+                         msg=why or "不在上传窗口/配额已用完", err=why)
+            _act("增量上传暂缓", why or "不在上传窗口", "info", notify=False)
+            return 4
+
+        _write_busy()
+        try:
+            fails = []
+            for p, nm, label in ((out, inc_name, "增量包"), (man, man_name, "清单"), (dpath, delta_name, "删除清单")):
+                _patch_state(stage="uploading", uploading=True, msg="正在上传%s %s" % (label, nm))
+                ok, err, _rsz, _sh = upload(p, nm, vol, c, gov, deadline=deadline, manual=manual)
+                if not ok:
+                    fails.append("%s失败：%s" % (label, err))
+                    break
+            if fails:
+                msg = "；".join(fails)
+                stg = "window_over" if "窗口" in msg else "verify_failed"
+                _patch_state(stage=stg, uploading=False, verified=False, err=msg, msg=msg,
+                             finished=_fmt_ts(), finished_epoch=time.time())
+                _act("增量镜像上传未全部成功", "%s（已中止，未更新链，下轮会从旧基线重新比对）" % msg, "warn")
+                return 4 if stg == "window_over" else 5
+
+            # 全部 3 件套上传且复核通过后才更新链！
+            rec = {
+                "name": inc_name,
+                "manifest": man_name,
+                "delta": delta_name,
+                "ts": _fmt_ts(),
+                "changed": changed_n,
+                "deleted": deleted_n,
+                "size": int(isize),
+                "verified": True,
+            }
+            incs = [r for r in (cur_chain.get("increments") or []) if isinstance(r, dict) and r.get("name") != inc_name]
+            incs.append(rec)
+            cur_chain["increments"] = incs
+            cur_chain["last_manifest"] = man_name
+            cur_chain["updated"] = rec["ts"]
+            chain[vol] = cur_chain
+            inc.save_chain(chain)
+            inc.save_manifest_copy(vol, man)
+            _patch_state(stage="done", uploading=False, verified=True, err=None,
+                         remote_size=isize, finished=rec["ts"], finished_epoch=time.time(),
+                         msg="增量 %d 改 / %d 删已上传并复核一致" % (changed_n, deleted_n))
+            _act("快照增量完成", "卷 %s：变更 %d、删除 %d，增量包 %.1f MB（已复核）" % (
+                vol, changed_n, deleted_n, isize / 1048576.0), "info", notify=False)
+            _local_cleanup(vol, chain, WORK)
+            return 0
+        except Blocked as e:
+            set_blocked(int(os.environ.get("COOLDOWN_MIN", "120") or 120))
+            _patch_state(stage="blocked", uploading=False, verified=False, err="115 风控：%s" % str(e)[:120],
+                         finished=_fmt_ts(), finished_epoch=time.time())
+            _act("增量上传触发 115 风控", str(e)[:140], "warn")
+            return 2
+        except _AbortUpload as e:
+            _patch_state(stage="window_over", uploading=False, verified=False, err=str(e), msg=str(e),
+                         finished=_fmt_ts(), finished_epoch=time.time())
+            return 4
+        finally:
+            _clear_busy()
+    except Blocked as e:
+        set_blocked(int(os.environ.get("COOLDOWN_MIN", "120") or 120))
+        _patch_state(stage="blocked", uploading=False, verified=False, err="115 风控：%s" % str(e)[:120],
+                     finished=_fmt_ts(), finished_epoch=time.time())
+        return 2
+    except Exception as e:
+        import traceback
+        _log("增量镜像异常：%s\n%s" % (e, traceback.format_exc()[-1200:]), "error")
+        _patch_state(stage="error", uploading=False, verified=False, err=str(e)[:240], msg=str(e)[:240],
+                     finished=_fmt_ts(), finished_epoch=time.time())
+        _act("快照增量异常中止", str(e)[:140], "error")
+        return 1
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--vol", default="root")
+    ap.add_argument("--pack-only", action="store_true")
+    ap.add_argument("--manifest-only", action="store_true")
+    ap.add_argument("--upload-only", action="store_true")
+    ap.add_argument("--incremental", action="store_true")
+    ap.add_argument("--manual", action="store_true", help="手动模式：忽略时间窗/配额，仅保留限速")
+    a = ap.parse_args(argv)
+    if not re.match(r"^[A-Za-z0-9_-]+$", a.vol or ""):
+        print("非法卷名：%s" % a.vol, file=sys.stderr)
+        return 10
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lf = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        _log("已有 snapshot_image 进程在运行，本次退出", "warn")
+        return 4
+
+    try:
+        if blocked_left() > 0:
+            _patch_state(stage="blocked", uploading=False, verified=False,
+                         err="115 风控冷却中（剩余 %d 秒）" % blocked_left(), msg="115 风控冷却中")
+            _log("115 风控冷却中，本次不执行")
+            return 2
+        c = cfg()
+        if a.manual or a.incremental and os.environ.get("NAS2115_MANUAL") == "1":
+            os.environ["NAS2115_MANUAL"] = "1"
+        gov = Governor(c, os.path.join(STATE_DIR, "governor.json"))
+
+        if a.upload_only:
+            st = _load_state()
+            rel = st.get("file") or st.get("archive")
+            path = os.path.join(WORK, os.path.basename(rel)) if rel else ""
+            if not path or not os.path.isfile(path):
+                _patch_state(stage="error", uploading=False, verified=False, err="重传文件不存在：%s" % (rel or "无"), msg="重传文件不存在")
+                return 3
+            _write_busy()
+            try:
+                ok, err, _rsz, _sh = upload(path, os.path.basename(path), a.vol, c, gov, manual=True)
+                _patch_state(stage="done" if ok else "verify_failed", uploading=False, verified=ok,
+                             err=None if ok else err, finished=_fmt_ts(), finished_epoch=time.time())
+                return 0 if ok else 5
+            finally:
+                _clear_busy()
+
+        if a.manifest_only:
+            snap_name, src = _latest_snap_dir(a.vol)
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            man_name = "snap-%s-%s.manifest.jsonl.zst" % (a.vol, stamp)
+            man = os.path.join(WORK, man_name)
+            os.makedirs(WORK, exist_ok=True)
+            _patch_state(stage="packing", vol=a.vol, pid=os.getpid(), started=time.time(),
+                         msg="正在生成清单", verified=False, err=None)
+            try:
+                manifest.build(man, [(src, "")], skip_fn=inc.is_skipped)
+                ok, err, _rsz, _sh = upload(man, man_name, a.vol, c, gov, manual=True)
+                _patch_state(stage="done" if ok else "verify_failed", uploading=False, verified=ok,
+                             err=None if ok else err, finished=_fmt_ts(), finished_epoch=time.time())
+                return 0 if ok else 5
             except Exception as e:
-                log("[镜像] 续跑主同步失败：%s" % str(e)[:100])
-    return 0 if verified else 5
+                _patch_state(stage="error", uploading=False, verified=False, err=str(e)[:200])
+                return 1
+
+        if a.incremental:
+            return run_incremental(a, c, gov)
+        return run_full(a, c, gov)
+    except Blocked as e:
+        set_blocked(120)
+        _patch_state(stage="blocked", uploading=False, err=str(e)[:200])
+        return 2
+    except Exception as e:
+        import traceback
+        _log("snapshot_image 未捕获异常：%s\n%s" % (e, traceback.format_exc()[-1200:]), "error")
+        _patch_state(stage="error", uploading=False, verified=False, err=str(e)[:200], finished=_fmt_ts())
+        return 1
+    finally:
+        try:
+            lf.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except SystemExit:
-        raise
-    except Exception as e:
-        import traceback; traceback.print_exc()
-        try:
-            cur = json.load(open(STATE, encoding="utf-8"))
-        except Exception:
-            cur = {}
-        cur.update({"stage": "error", "err": str(e)[:200]})
-        save(cur)
-        raise SystemExit(1)
+    sys.exit(main())

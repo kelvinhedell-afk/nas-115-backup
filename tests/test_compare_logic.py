@@ -73,26 +73,29 @@ class CompareCase(unittest.TestCase):
 
     # ---------- 核对可信度 ----------
     def test_snapshot_makes_absent_file_look_present(self):
-        """KNOWN DEFECT（证据自证）：远端只有 a.txt，snapshot 声称 b.txt 也在；
-        15 分钟内核对照抄 snapshot，直接报"全部一致"。"""
+        """已修复：compare 不再采信 sync 自述的 snapshot，直接查真实 115 目录。"""
         self.write("a.txt", "aaaa")
         self.write("b.txt", "bbb")
         self.far.put_file(self.photo_cid, "a.txt", 4)          # 远端真实只有 a.txt
         self.snapshot({"a.txt": 4, "b.txt": 3})                # sync 的自述里有 b.txt
         item = self.run_compare()["sources"][0]
-        self.assertEqual(item["counts"]["missing"], 0, "当前实现会漏报（把不存在的 b.txt 算作一致）")
-        self.assertEqual(item["counts"]["match"], 2)
+        self.assertEqual(item["counts"]["missing"], 1, "远端缺 b.txt 必须如实报缺失")
+        self.assertEqual(item["counts"]["match"], 1)
+        self.assertFalse(item["ok"])
 
     def test_same_state_but_stale_snapshot_reports_missing(self):
-        """同样的本地/远端，只把 snapshot 判过期，结论就从"一致"变成"缺 1"。"""
+        """无论 TTL 设为多少，结论都必须只取决于真实远端：缺 1。"""
         self.write("a.txt", "aaaa")
         self.write("b.txt", "bbb")
         self.far.put_file(self.photo_cid, "a.txt", 4)
         self.snapshot({"a.txt": 4, "b.txt": 3})
-        os.environ["CMP_SNAPSHOT_TTL"] = "0"                   # 强制走真实接口
+        os.environ["CMP_SNAPSHOT_TTL"] = "0"
         item = self.run_compare()["sources"][0]
         self.assertEqual(item["counts"]["missing"], 1)
         self.assertEqual(item["counts"]["match"], 1)
+        os.environ["CMP_SNAPSHOT_TTL"] = "900"
+        item2 = self.run_compare()["sources"][0]
+        self.assertEqual(item2["counts"]["missing"], 1)
 
     def test_size_mismatch_lists_differ_files(self):
         """differ 不仅给数量，还给可操作的差异清单（path / local / remote），供"一键重传"用。"""
@@ -104,39 +107,48 @@ class CompareCase(unittest.TestCase):
         self.assertEqual(item["differ_files"], [{"path": "a.txt", "local": 4, "remote": 9}])
 
     def test_missing_detail_truncated_without_flag(self):
-        """KNOWN DEFECT：明细固定截断到 500 条且不标记 truncated；
-        界面拿 files.length 当总数，会把 501 说成"共 500 个"。"""
+        """已修复：counts.missing 是真实总数，明细截断到 500 并显式 truncated=True。"""
         for i in range(501):
             self.write("f%03d.bin" % i, "x")
         os.environ["CMP_SNAPSHOT_TTL"] = "0"
         item = self.run_compare()["sources"][0]
         self.assertEqual(item["local_files"], 501)
         self.assertEqual(item["counts"]["missing"], 501)
-        self.assertEqual(len(item["new_files"]), 500, "明细被无声截断到 500 条")
-        self.assertNotIn("truncated", item, "没有截断标记，调用方无从知道明细不全")
+        self.assertEqual(len(item["new_files"]), 500)
+        self.assertIs(item["truncated"], True)
+        self.assertEqual(item["failed"], 501)
 
     def test_missing_count_capped_silently_when_root_dir_missing(self):
-        """KNOWN DEFECT：远端连源目录都没有时，明细截断到 500 条，
-        而 counts.missing 直接用明细长度 → 少报数量，且没有截断标记。"""
+        """已修复：远端无备份根目录时 counts.missing 也是真实总数 501，不少报。"""
         for i in range(501):
             self.write("f%03d.bin" % i, "x")
-        del self.far.tree[0]["NAS备份"]         # 远端没有备份根目录
-        os.environ["CMP_SNAPSHOT_TTL"] = "0"
-        item = self.run_compare()["sources"][0]
-        self.assertEqual(item["local_files"], 501)
-        self.assertEqual(item["counts"]["missing"], 500, "被截断后少报 1 个")
-        self.assertIn("note", item)
-
-    def test_result_has_no_machine_verdict(self):
-        """KNOWN DEFECT：结果里没有 ok/pass 字段，main() 也不返回退出码，
-        cron / 监控拿不到"这轮核对到底过没过"。"""
-        self.write("a.txt", "aaaa")
+        del self.far.tree[0]["NAS备份"]
         os.environ["CMP_SNAPSHOT_TTL"] = "0"
         data = self.run_compare()
         item = data["sources"][0]
-        for key in ("ok", "pass", "verdict", "failed"):
-            self.assertNotIn(key, item)
-        self.assertNotIn("ok", data)
+        self.assertEqual(item["local_files"], 501)
+        self.assertEqual(item["counts"]["missing"], 501, "总数不能被明细截断长度代替")
+        self.assertTrue(item.get("note"))
+        self.assertIs(item["truncated"], True)
+        self.assertTrue(data["done"], "核对流程跑完了（结论是有差异），done 应为 True")
+        self.assertFalse(data["ok"])
+
+    def test_result_has_no_machine_verdict(self):
+        """已修复：item 带 ok/verdict/failed，顶层带 ok；一致时 ok=True，有差异时 ok=False。"""
+        self.write("a.txt", "aaaa")
+        data = self.run_compare()
+        item = data["sources"][0]
+        self.assertIs(item["ok"], False)
+        self.assertEqual(item["verdict"], "diff")
+        self.assertIs(data["ok"], False)
+        self.assertIs(data["done"], True)
+        # 远端补齐后应判定通过
+        self.far.put_file(self.photo_cid, "a.txt", 4)
+        data2 = self.run_compare()
+        self.assertIs(data2["sources"][0]["ok"], True)
+        self.assertIs(data2["ok"], True)
+        self.assertEqual(cmp.exit_code_for(data), 3)
+        self.assertEqual(cmp.exit_code_for(data2), 0)
 
     def test_blocked_compare_is_saved_as_not_done(self):
         """风控导致没核对任何东西时，落盘必须 done=False + blocked=True，

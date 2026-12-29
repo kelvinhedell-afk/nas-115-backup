@@ -19,7 +19,10 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-VERSION = "1.3.0"
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+import nasutil
+VERSION = "1.4.0"
 PORT_DEFAULT = 8899
 UNIT = "/etc/systemd/system/nas2-115-web.service"
 APPCENTER = "/var/apps/nas2-115"
@@ -43,25 +46,18 @@ def read_json(path):
 
 
 def read_env(path):
-    cfg = {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                cfg[k.strip()] = v.strip().strip('"')
-    except Exception:
-        pass
-    return cfg
+    return nasutil.read_env(path)
 
 
 def port_of():
     for p in (os.path.join(ROOT, "web.conf"), os.path.join(DATA, "web.conf")):
         d = read_json(p) or {}
-        if d.get("port"):
-            return int(d["port"]), p
+        try:
+            port = int(d.get("port") or 0)
+        except Exception:
+            continue
+        if 1 <= port <= 65535:
+            return port, p
     return PORT_DEFAULT, ""
 
 
@@ -137,7 +133,7 @@ def check_port(checks):
     port, src = port_of()
     hits = listening(port)
     if hits:
-        ours = bool(os.popen("pgrep -af 'app.py' 2>/dev/null | grep -c 'app.py'").read().strip() not in ("", "0"))
+        ours = bool(our_app_procs())
         list_free(checks, "port", "WebUI 端口 %d" % port, "ok" if ours else "warn",
                   "已被占用（%s）" % hits[0].split()[3] + ("，是本程序" if ours else "，可能是其它服务"),
                   "" if ours else "换端口：bootstrap.sh --port <其它端口>，或先停掉占用者",
@@ -146,11 +142,19 @@ def check_port(checks):
         list_free(checks, "port", "WebUI 端口 %d" % port, "ok", "空闲", "", "")
 
 
+def our_app_procs():
+    """只匹配真正的 python .../app.py 进程（精确 argv[0]/argv[1]），绝不把编辑器或 grep 参数算进去。"""
+    try:
+        return [(pid, argv) for pid, argv in nasutil.procs_by_script("app.py")
+                if len(argv) > 1 and os.path.basename(argv[1]) == "app.py"]
+    except Exception:
+        return []
+
+
 def app_running():
-    rc, out, _ = sh("pgrep -af 'app.py' 2>/dev/null")
-    for line in (out or "").splitlines():
-        if "app.py" in line and "pgrep" not in line and "doctor.py" not in line:
-            return line.strip()
+    ps = our_app_procs()
+    if ps:
+        return "%d %s" % (ps[0][0], " ".join(ps[0][1]))
     return ""
 
 
@@ -185,7 +189,8 @@ def install_dir():
 
 
 def check_cron(checks):
-    files = ["/etc/cron.d/nas2-115", "/etc/cron.d/nas2-115-inc", "/etc/cron.d/nas2-115-self"]
+    files = ["/etc/cron.d/nas2-115", "/etc/cron.d/nas2-115-inc", "/etc/cron.d/nas2-115-self",
+             "/etc/cron.d/nas2-115-sys"]
     d = install_dir()
     have, ours = [], []
     for f in files:
@@ -200,21 +205,23 @@ def check_cron(checks):
             pass
     rc, out, _ = sh("systemctl is-active cron 2>/dev/null || systemctl is-active crond 2>/dev/null")
     out = out if out == "active" else ""
-    if len(ours) == 3:
+    cd = read_json(os.path.join(DATA, "state", "cron_desired.json")) or read_json(os.path.join(ROOT, "state", "cron_desired.json")) or {}
+    if len(ours) == 4:
         list_free(checks, "cron", "定时任务", "ok",
-                  "三条定时齐全（指向 %s），cron %s" % (d, out or "未运行"),
+                  "四条定时齐全（主同步/增量/自检/系统备份，指向 %s），cron %s" % (d, out or "未运行"),
                   "" if out else "cron 守护进程没在跑：sudo systemctl start cron",
                   "" if out else "sudo systemctl enable --now cron")
+    elif cd.get("enabled") is False and len(ours) == 3 and "/etc/cron.d/nas2-115" not in ours:
+        list_free(checks, "cron", "定时任务", "ok", "主同步已按用户设置停用；增量/自检/系统备份定时正常", "", "")
     elif not have:
         list_free(checks, "cron", "定时任务", "warn", "未安装（全新安装时由 bootstrap 写入）",
-                  "装好后自检会自动补齐三条", "sudo bash bootstrap.sh")
+                  "装好后自检会自动补齐四条", "sudo bash bootstrap.sh")
     else:
         bad = [os.path.basename(f) for f in files if f not in ours]
         list_free(checks, "cron", "定时任务", "warn",
                   "缺少或指向旧目录：%s" % ",".join(bad),
                   "跑一次自检自动按当前目录重建（C2 会自愈）",
                   "sudo %s/selfcheck.py" % d)
-
 
 def check_disk(checks):
     try:
@@ -257,7 +264,12 @@ def check_115(checks):
     for p in (os.path.join(ROOT, "state/115_cookies.json"), os.path.join(DATA, "state/115_cookies.json")):
         cookie = cookie or read_json(p)
     if cookie and (cookie.get("UID") or cookie.get("CID")):
-        list_free(checks, "115", "115 登录态", "ok", "已有 Cookie（UID %s）" % str(cookie.get("UID"))[:12], "", "")
+        ckst = read_json(os.path.join(DATA, "state", "cookie_status.json")) or read_json(os.path.join(ROOT, "state", "cookie_status.json")) or {}
+        if ckst.get("ok") is False:
+            list_free(checks, "115", "115 登录态", "warn", "Cookie 最近验证已失效：%s" % str(ckst.get("msg") or "")[:80],
+                      "在网页「备份」页重新扫码登录", "")
+        else:
+            list_free(checks, "115", "115 登录态", "ok", "已有 Cookie（UID %s）" % str(cookie.get("UID"))[:12], "", "")
     else:
         list_free(checks, "115", "115 登录态", "warn", "未登录",
                   "安装后在网页「备份 → 扫码登录」用手机 115 App 扫一下", "")
@@ -279,7 +291,7 @@ def check_health(checks):
         return
     import base64
     tok = base64.b64encode(("%s:%s" % (web.get("user", "admin"), web.get("pass", ""))).encode()).decode()
-    rc, out, _ = sh("curl -s -m 5 -H 'Authorization: Basic %s' http://127.0.0.1:%d/api/health" % (tok, port), timeout=8)
+    rc, out, _ = sh("curl -s --noproxy '*' -m 5 -H 'Authorization: Basic %s' http://127.0.0.1:%d/api/health" % (tok, port), timeout=8)
     if rc != 0 or not out.startswith("{"):
         list_free(checks, "health", "WebUI 体检", "warn", "接口无响应（服务可能没起）",
                   "systemctl status nas2-115-web", "sudo systemctl start nas2-115-web")

@@ -1,16 +1,18 @@
 #!/bin/bash
-# 安装后：初始化卷内数据目录、生成 WebUI 初始密码、停用旧 systemd 版本
+# 安装后（覆盖升级也走这里）：初始化数据目录、生成 WebUI 初始密码、停用旧 systemd 版本。
+# 注意：绝不在回调里调用 main start（回调工作目录是临时解包目录，启动统一交给应用中心）。
 set -u
 MAIN_DIR="$(cd "$(dirname "$0")" && pwd)"
-BASEDIR="$(dirname "$MAIN_DIR")"
-VARDIR="${TRIM_PKGVAR:-$BASEDIR/var}"
+VARDIR="${TRIM_PKGVAR:-/vol1/@appdata/nas2-115}"
+case "${VARDIR%/}" in
+  */nas2-115) ;;
+  *) VARDIR="/vol1/@appdata/nas2-115" ;;
+esac
 LOG="$VARDIR/info.log"
 mkdir -p "$VARDIR"
 echo "$(date '+%Y-%m-%d %H:%M:%S') - install_callback start" >> "$LOG" 2>/dev/null
 
 bash "$MAIN_DIR/main" prepare >> "$LOG" 2>&1 || true
-# 幂等启动：应用中心没有自动拉起时，桌面图标也能直接打开
-bash "$MAIN_DIR/main" start >> "$LOG" 2>&1 || true
 
 PWFILE="$VARDIR/data/initial-password.txt"
 if [ -s "$PWFILE" ]; then
@@ -18,7 +20,6 @@ if [ -s "$PWFILE" ]; then
   echo " 115 自动备份 —— WebUI 初始账号： admin"
   echo " 初始密码： $(cat "$PWFILE")"
   echo " 安装完成后在飞牛桌面点击「115 自动备份」图标进入。"
-  echo " 登录后请到「设置 → 账号与密码」修改。"
   echo "=============================================="
 fi
 

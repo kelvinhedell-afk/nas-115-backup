@@ -1,25 +1,115 @@
 #!/bin/bash
 # 115 自动备份 - 启停脚本（自包含安装包）
-#   代码: $TRIM_APPDEST/app     运行环境: $TRIM_APPDEST/runtime    依赖: $TRIM_APPDEST/pylib
-#   数据: $TRIM_PKGVAR/data    （config.env / web.conf / state / logs 持久在卷里，升级不丢）
+#   代码: <TROOT>/app     运行环境: <TROOT>/runtime    依赖: <TROOT>/pylib
+#   数据: <VARDIR>/data   （config.env / web.conf / state / logs 持久在卷里，升级不丢）
 set -u
 
-MAIN_DIR="$(cd "$(dirname "$0")" && pwd)"
+MAIN_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
 BASEDIR="$(dirname "$MAIN_DIR")"
-APPDIR="$BASEDIR/target/app"
-RUNTIME="$BASEDIR/target/runtime"
-PYLIB="$BASEDIR/target/pylib"
-VARDIR="${TRIM_PKGVAR:-$BASEDIR/var}"
+
+_pick_root() {
+  local c
+  for c in "${TRIM_APPDEST:-}" "$BASEDIR/target" "$BASEDIR"; do
+    [ -n "$c" ] || continue
+    if [ -x "$c/runtime/bin/python3.12" ] && [ -f "$c/app/app.py" ]; then
+      printf '%s' "$c"; return 0
+    fi
+  done
+  for c in "${TRIM_APPDEST:-}" "$BASEDIR/target" "$BASEDIR"; do
+    [ -n "$c" ] || continue
+    if [ -f "$c/app/app.py" ]; then printf '%s' "$c"; return 0; fi
+  done
+  case "$BASEDIR" in
+    *appcenter-downloads*) printf '%s' "$BASEDIR"; return 0 ;;
+  esac
+  printf '%s/target' "$BASEDIR"
+}
+
+_fix_vardir() {
+  local cand="${TRIM_PKGVAR:-}"
+  cand="${cand%/}"
+  if [ -n "$cand" ]; then
+    case "$cand" in
+      *deepseek-harness*|*/.dsh/*|*/dsh/*)
+        ;;  # 明确的其它 Agent 运行目录（如 DSH 继承的 TRIM_PKGVAR），拒绝采纳
+      /vol1/@appdata/*|/var/apps/*)
+        case "$cand" in
+          */nas2-115|*/nas2-115/*) printf '%s' "$cand"; return 0 ;;
+        esac
+        ;;
+      *)
+        printf '%s' "$cand"; return 0 ;;
+    esac
+  fi
+  if [ -d /var/apps/nas2-115 ] && [ ! -d /vol1/@appdata ]; then printf '%s' "/var/apps/nas2-115/var"; return 0; fi
+  if [ -d /vol1/@appdata ]; then printf '%s' "/vol1/@appdata/nas2-115"; return 0; fi
+  printf '%s/var' "$BASEDIR"
+}
+
+TROOT="$(_pick_root)"
+APPDIR="$TROOT/app"
+RUNTIME="$TROOT/runtime"
+PYLIB="$TROOT/pylib"
+VARDIR="$(_fix_vardir)"
 DATA="$VARDIR/data"
-PORT="${TRIM_SERVICE_PORT:-8899}"
 LOG_FILE="$VARDIR/info.log"
 PID_FILE="$VARDIR/app.pid"
-SOCKET="$BASEDIR/target/nas2-115.sock"
+SOCKET="$TROOT/nas2-115.sock"
 
-mkdir -p "$VARDIR" "$DATA/state" "$DATA/logs"
 log_msg() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE" 2>/dev/null; }
-check_process() { local pid="$1"; [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; }
-port_busy() { ss -ltn 2>/dev/null | grep -q ":$PORT "; }
+
+get_port() {
+  local p=""
+  if [ -r "$DATA/web.conf" ]; then
+    p=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$DATA/web.conf" 2>/dev/null | head -n 1)
+  fi
+  p="${p:-${TRIM_SERVICE_PORT:-8899}}"
+  case "$p" in ''|*[!0-9]*) p=8899 ;; esac
+  if [ "$p" -lt 1 ] 2>/dev/null || [ "$p" -gt 65535 ] 2>/dev/null; then p=8899; fi
+  printf '%s' "$p"
+}
+port_busy() { local port; port=$(get_port); ss -ltn 2>/dev/null | grep -q ":$port "; }
+
+# 精确进程判定（纯 bash 读 /proc/<pid>/cmdline NUL 分隔，绝不按子串匹配或 pkill -f）
+_READ_A0="" _READ_A1=""
+_read_argv2() {
+  _READ_A0="" _READ_A1=""
+  [ -r "/proc/$1/cmdline" ] || return 1
+  local x="" n=0
+  while IFS= read -r -d '' x; do
+    if [ "$n" -eq 0 ]; then _READ_A0="$x"
+    elif [ "$n" -eq 1 ]; then _READ_A1="$x"; return 0; fi
+    n=$((n + 1))
+  done < "/proc/$1/cmdline"
+  return 1
+}
+
+is_our_app_pid() {
+  local pid="$1"
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ] || return 1
+  _read_argv2 "$pid" || return 1
+  local b0="${_READ_A0##*/}" b1="${_READ_A1##*/}"
+  case "$b0" in python*) ;; *) return 1 ;; esac
+  [ "$b1" = "app.py" ] || return 1
+  case "$_READ_A1" in
+    "$APPDIR/app.py") return 0 ;;
+  esac
+  local r1 r2
+  r1=$(readlink -f "$_READ_A1" 2>/dev/null || true)
+  r2=$(readlink -f "$APPDIR/app.py" 2>/dev/null || true)
+  [ -n "$r1" ] && [ "$r1" = "$r2" ]
+}
+
+find_app_pids() {
+  local d p
+  for d in /proc/[0-9]*; do
+    p="${d#/proc/}"
+    if is_our_app_pid "$p"; then printf '%s\n' "$p"; fi
+  done
+}
+
+alive_pid() { [ -n "$1" ] && [ -d "/proc/$1" ] && kill -0 "$1" 2>/dev/null; }
 
 rand_pass() {
   local s=""
@@ -28,11 +118,10 @@ rand_pass() {
   printf '%s' "$s"
 }
 
-# 找到旧版（源码部署 / 1.1.x）的数据目录：project.path → data/legacy.path → 有限范围兜底搜索
 find_legacy() {
   local p="" c d
-  if [ -r "$APPDIR/project.path" ]; then p=$(head -n 1 "$APPDIR/project.path" | tr -d '\r'); fi
-  if [ -z "$p" ] && [ -r "$DATA/legacy.path" ]; then p=$(head -n 1 "$DATA/legacy.path" | tr -d '\r'); fi
+  if [ -r "$DATA/legacy.path" ]; then p=$(head -n 1 "$DATA/legacy.path" | tr -d '\r'); fi
+  if [ -z "$p" ] && [ -r "$APPDIR/project.path" ]; then p=$(head -n 1 "$APPDIR/project.path" | tr -d '\r'); fi
   if [ -z "$p" ]; then
     for c in /vol1/@appshare/*/config.env /vol1/@appshare/*/*/config.env /vol1/1000/*/config.env; do
       [ -f "$c" ] || continue
@@ -46,7 +135,6 @@ find_legacy() {
   printf '%s' "$p"
 }
 
-# 把旧目录内容迁到 dst：小项复制，大目录（>= 阈值 MB）保留原位置并软链接，避免复制几十 GB 归档
 migrate_dir() {
   local src="$1" dst="$2" th="${3:-${NAS2115_MIGRATE_BIG_MB:-200}}" e n sz
   for e in "$src"/* "$src"/.[!.]*; do
@@ -55,60 +143,72 @@ migrate_dir() {
     if [ -e "$dst/$n" ] || [ -L "$dst/$n" ]; then continue; fi
     sz=$(du -sm "$e" 2>/dev/null | cut -f1)
     sz="${sz:-0}"
-    if [ -d "$e" ] && [ "$sz" -ge "$th" ]; then
+    if [ -d "$e" ] && [ ! -L "$e" ] && [ "$sz" -ge "$th" ] 2>/dev/null; then
       ln -sfn "$e" "$dst/$n" 2>/dev/null || true
       log_msg "迁移：$n 共 ${sz}MB，保留原位置并软链接"
     else
-      cp -a "$e" "$dst/" 2>/dev/null || true
+      cp -a "$e" "$dst/" 2>/dev/null || log_msg "警告：迁移 $n 失败（已保留原文件不删除）"
     fi
   done
 }
 
-# 把代码目录里的数据项迁到卷内 data/ 并改成软链接（首次安装、老包升级都会走）
 ensure_data() {
+  mkdir -p "$VARDIR" "$DATA" "$DATA/state" "$DATA/logs" 2>/dev/null || true
   local name src dst
   for name in state logs; do
     src="$APPDIR/$name"; dst="$DATA/$name"
     mkdir -p "$dst"
     if [ -e "$src" ] && [ ! -L "$src" ]; then
-      cp -a "$src/." "$dst/" 2>/dev/null || true
-      rm -rf "$src"
+      # 复制成功后才允许删除源目录，绝不 cp 失败后 rm -rf
+      if cp -a "$src/." "$dst/" 2>/dev/null; then
+        rm -rf "$src"
+      else
+        log_msg "警告：迁移 $src 到 $dst 复制失败，保留原目录不删除"
+        continue
+      fi
     fi
     [ -L "$src" ] || ln -sfn "$dst" "$src" 2>/dev/null || true
   done
   for name in config.env web.conf; do
     src="$APPDIR/$name"; dst="$DATA/$name"
     if [ -e "$src" ] && [ ! -L "$src" ]; then
-      [ -e "$dst" ] || cp -a "$src" "$dst" 2>/dev/null || true
-      rm -f "$src"
+      if [ -e "$dst" ] || cp -a "$src" "$dst" 2>/dev/null; then
+        rm -f "$src"
+      else
+        log_msg "警告：迁移 $src 失败，保留原文件不删除"
+        continue
+      fi
     fi
     [ -L "$src" ] || ln -sfn "$dst" "$src" 2>/dev/null || true
   done
-  # 旧版（源码部署 / 1.1.x）把配置与状态放在别处：首次升级时迁过来
-  LEGACY=$(find_legacy)
-  if [ -n "$LEGACY" ] && [ -d "$LEGACY" ] && [ "$LEGACY" != "$APPDIR" ]; then
-    [ -s "$DATA/config.env" ] || cp -a "$LEGACY/config.env" "$DATA/config.env" 2>/dev/null || true
-    [ -s "$DATA/web.conf" ] || cp -a "$LEGACY/web.conf" "$DATA/web.conf" 2>/dev/null || true
-    [ -d "$LEGACY/state" ] && migrate_dir "$LEGACY/state" "$DATA/state"
-    [ -d "$LEGACY/logs" ] && migrate_dir "$LEGACY/logs" "$DATA/logs"
-    printf '%s\n' "$LEGACY" > "$DATA/legacy.path" 2>/dev/null || true
-    log_msg "已从旧版目录迁移配置与状态：$LEGACY"
+  if [ ! -f "$DATA/.legacy_migrated" ]; then
+    local LEGACY
+    LEGACY=$(find_legacy)
+    if [ -n "$LEGACY" ] && [ -d "$LEGACY" ] && [ "$(readlink -f "$LEGACY" 2>/dev/null)" != "$(readlink -f "$DATA" 2>/dev/null)" ] && [ "$LEGACY" != "$APPDIR" ]; then
+      [ -s "$DATA/config.env" ] || cp -a "$LEGACY/config.env" "$DATA/config.env" 2>/dev/null || true
+      [ -s "$DATA/web.conf" ] || cp -a "$LEGACY/web.conf" "$DATA/web.conf" 2>/dev/null || true
+      [ -d "$LEGACY/state" ] && migrate_dir "$LEGACY/state" "$DATA/state"
+      [ -d "$LEGACY/logs" ] && migrate_dir "$LEGACY/logs" "$DATA/logs"
+      printf '%s\n' "$LEGACY" > "$DATA/legacy.path" 2>/dev/null || true
+      log_msg "已从旧版目录迁移配置与状态（仅此一次）：$LEGACY"
+    fi
+    : > "$DATA/.legacy_migrated" 2>/dev/null || true
   fi
   [ -s "$DATA/config.env" ] || { [ -f "$APPDIR/config.example.env" ] && cp -a "$APPDIR/config.example.env" "$DATA/config.env"; }
   if [ ! -s "$DATA/web.conf" ]; then
-    local pw pwfile
+    local pw pwfile port_init
     pw=$(rand_pass)
-    printf '{"port":8899,"user":"admin","pass":"%s"}' "$pw" > "$DATA/web.conf"
+    port_init=$(get_port)
+    printf '{"port":%s,"user":"admin","pass":"%s"}' "$port_init" "$pw" > "$DATA/web.conf"
     chmod 600 "$DATA/web.conf"
     pwfile="$DATA/initial-password.txt"
     printf '%s\n' "$pw" > "$pwfile"
     chmod 600 "$pwfile"
-    log_msg "首次安装：WebUI 初始账号 admin / 密码 $pw（同时写在 $pwfile）"
+    log_msg "首次安装：WebUI 初始账号 admin 已生成随机密码（保存在 $pwfile）"
   fi
   chmod 600 "$DATA/config.env" 2>/dev/null || true
 }
 
-# 生成 .venv/bin/python 启动器（app.py 与各脚本都按这个路径调用解释器）
 ensure_runner() {
   mkdir -p "$APPDIR/.venv/bin"
   cat > "$APPDIR/.venv/bin/python" <<'RUNNER'
@@ -130,48 +230,87 @@ RUNNER
   chmod 755 "$APPDIR/.venv/bin/python"
 }
 
-prepare() { ensure_runner; ensure_data; }
+prepare() {
+  ensure_runner
+  ensure_data
+}
 
 status() {
-  local pid=""
-  [ -r "$PID_FILE" ] && pid=$(head -n 1 "$PID_FILE" | tr -d '[:space:]')
-  if check_process "$pid"; then return 0; fi
-  if port_busy; then return 0; fi
+  local pids
+  pids=$(find_app_pids)
+  if [ -n "$pids" ]; then return 0; fi
   return 3
 }
 
 start_process() {
-  if status; then log_msg "已在运行（端口 $PORT 已监听或 pid 存活），跳过启动"; return 0; fi
+  local pids
+  pids=$(find_app_pids)
+  if [ -n "$pids" ]; then log_msg "已在运行（pid=$(echo "$pids" | tr '\n' ' ')），跳过启动"; return 0; fi
   prepare
-  if [ ! -x "$APPDIR/.venv/bin/python" ]; then
-    echo "缺少内置 Python 运行环境" > "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null
-    log_msg "missing runtime: $RUNTIME"
+  if [ ! -x "$APPDIR/.venv/bin/python" ] || [ ! -x "$RUNTIME/bin/python3.12" ]; then
+    echo "缺少内置 Python 运行环境：$RUNTIME/bin/python3.12" > "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null
+    log_msg "missing runtime: $RUNTIME/bin/python3.12 (TROOT=$TROOT)，拒绝启动"
     return 1
   fi
-  log_msg "starting $APPDIR/app.py (port $PORT)"
+  if [ ! -f "$APPDIR/app.py" ]; then
+    log_msg "missing app.py: $APPDIR/app.py，拒绝启动"
+    return 1
+  fi
+  if port_busy; then
+    log_msg "端口 $(get_port) 已被其它程序占用且未检测到本应用进程，启动失败（不抢占不 kill 其它程序）"
+    echo "端口 $(get_port) 已被其它程序占用" > "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null
+    return 1
+  fi
+  log_msg "starting $APPDIR/app.py (port $(get_port))"
   cd "$APPDIR" || return 1
-  NAS2115_SOCKET="$SOCKET" NAS2115_DATA="$DATA" setsid "$APPDIR/.venv/bin/python" "$APPDIR/app.py" >> "$LOG_FILE" 2>&1 &
-  printf "%s" "$!" > "$PID_FILE"
-  sleep 2
-  if status; then log_msg "started pid=$(cat "$PID_FILE")"; return 0; fi
-  log_msg "start failed"
+  NAS2115_SOCKET="$SOCKET" NAS2115_DATA="$DATA" setsid "$APPDIR/.venv/bin/python" "$APPDIR/app.py" >> "$LOG_FILE" 2>&1 < /dev/null &
+  local cpid=$!
+  printf '%s\n' "$cpid" > "$PID_FILE.tmp.$$" 2>/dev/null && mv -f "$PID_FILE.tmp.$$" "$PID_FILE" 2>/dev/null || true
+  local i=0
+  while [ "$i" -lt 50 ]; do
+    if status; then
+      if port_busy || [ -S "$SOCKET" ]; then
+        log_msg "started pid=$(cat "$PID_FILE" 2>/dev/null)"
+        return 0
+      fi
+    fi
+    if ! alive_pid "$cpid" && [ -z "$(find_app_pids)" ] && [ "$i" -gt 5 ]; then
+      log_msg "start failed: 子进程 $cpid 提前退出"
+      return 1
+    fi
+    sleep 0.2
+    i=$((i + 1))
+  done
+  log_msg "start failed: 10 秒内未完成监听"
   return 1
 }
 
 stop_process() {
   log_msg "stopping"
-  local pid=""
-  [ -r "$PID_FILE" ] && pid=$(head -n 1 "$PID_FILE" | tr -d '[:space:]')
-  if check_process "$pid"; then
-    kill -TERM "$pid" 2>/dev/null
-    local i=0
-    while check_process "$pid" && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done
-    check_process "$pid" && kill -9 "$pid" 2>/dev/null
-  else
-    pkill -f "$APPDIR/app.py" 2>/dev/null
-  fi
+  local pids pid i left
+  pids=$(find_app_pids)
+  for pid in $pids; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  i=0
+  while [ "$i" -lt 30 ]; do
+    left=""
+    for pid in $pids; do
+      if alive_pid "$pid" && is_our_app_pid "$pid"; then left="$left $pid"; fi
+    done
+    [ -z "$left" ] && break
+    sleep 0.2
+    i=$((i + 1))
+  done
+  for pid in $pids; do
+    if alive_pid "$pid" && is_our_app_pid "$pid"; then
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+  done
   rm -f "$PID_FILE"
-  rm -f "$SOCKET" 2>/dev/null
+  if [ -z "$(find_app_pids)" ]; then
+    rm -f "$SOCKET" 2>/dev/null || true
+  fi
   return 0
 }
 

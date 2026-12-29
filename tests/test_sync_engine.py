@@ -32,7 +32,8 @@ class EngineCase(unittest.TestCase):
         os.makedirs(os.path.join(self.tmp, "logs"))
         self._saved = {k: getattr(sd, k) for k in
                        ("ROOT", "PROG", "LOGS", "CK", "BLOCK_FILE", "cfg", "Api", "P115Client",
-                        "Governor", "CONF")}
+                        "Governor", "CONF", "RETRY_BASE_SEC")}
+        sd.RETRY_BASE_SEC = 0.01
         # 上传闸门按真实时钟判断"是否在 01:00-06:00 窗口内"，会让用例在
         # 白天全部走 defer 分支、随运行时刻飘。这里换成恒定放行的替身，
         # 闸门本身的窗口/占空比逻辑由 tests/test_governor.py 用假时钟单独测。
@@ -129,9 +130,8 @@ class EngineCase(unittest.TestCase):
         self.run_main()
         self.assertEqual(self.client.far.listing(["NAS备份", os.path.basename(self.src)]).get("new.txt"), 1)
 
-    @unittest.expectedFailure
     def test_edited_file_same_size_should_be_reuploaded(self):
-        """KNOWN DEFECT：引擎只比大小，同尺寸改内容永远不会重传。"""
+        """同尺寸但内容变化必须重传（sha1/本地哈希缓存判定）。"""
         p = self.write("a.txt", "AAAA")
         self.run_main()
         with open(p, "w", encoding="utf-8") as f:
@@ -139,6 +139,7 @@ class EngineCase(unittest.TestCase):
         self.run_main()
         ups = [u for u in self.far.uploads if u[1] == "a.txt"]
         self.assertEqual(len(ups), 2, "内容变了（同尺寸）也应重传")
+        self.assertEqual(self.far.listing(["NAS备份", os.path.basename(self.src)]).get("a.txt"), 4)
 
     def test_modified_file_with_new_size_is_uploaded(self):
         p = self.write("a.txt", "AAAA")
@@ -149,13 +150,12 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(self.far.listing(["NAS备份", os.path.basename(self.src)]).get("a.txt"), 6)
 
     def test_local_delete_does_not_delete_remote(self):
-        """KNOWN DEFECT：DELETE_EXTRA 在 sync_direct.py 里根本没有实现。"""
+        """设计不变量：NAS->115 是增量备份，本地删除默认不删远端（防止误删云端副本）。"""
         self.write("a.txt", "aaa")
         self.run_main()
         os.remove(os.path.join(self.src, "a.txt"))
-        self.config_delete_extra = True   # 配置项即便为 1 也不生效
         self.run_main()
-        self.assertEqual(self.remote().get("a.txt"), 3, "当前实现不会删远端（配置项悬空）")
+        self.assertEqual(self.remote().get("a.txt"), 3, "本地删除不应删除云端已有文件")
 
     def test_excludes_skip_dirs_and_files(self):
         self.write("@eaDir/x.txt", "xxx")
@@ -204,15 +204,22 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(sub, {"a.txt": 3}, "恢复后应补传")
 
     def test_mkdir_without_cid_falls_back_to_pid_zero(self):
-        """KNOWN DEFECT：/files/add 不返回 cid 时 mkdir 返回 0，
-        之后该目录下所有文件都上传到 pid=0（网盘根），远端目录变成空。"""
+        """已修复（S3）：/files/add 不返回有效 cid 且回读父目录也找不到时，
+        必须记目录失败并跳过该目录，绝不把文件上传到 pid=0（网盘根）。"""
         self.write("sub/a.txt", "aaa")
         self.far.mkdir_no_cid.add("sub")
         self.run_main()
         pids = [pid for pid, name, _s, _h in self.far.uploads if name == "a.txt"]
-        self.assertEqual(pids, [0], "当前实现会把文件传到根目录（应为：建目录失败即跳过该目录）")
+        self.assertEqual(pids, [], "建目录拿不到 cid 时绝不能往根目录 pid=0 传文件")
+        prog = json.load(open(sd.PROG, encoding="utf-8"))
+        self.assertGreaterEqual(prog["errors"], 1)
+        self.assertIn("目录失败", self.log_text())
+        # 故障恢复后下一轮正常补传
+        self.far.mkdir_no_cid.clear()
+        self.run_main()
+        sub = self.far.listing(["NAS备份", os.path.basename(self.src), "sub"])
+        self.assertEqual(sub, {"a.txt": 3})
 
-    # ---------- 风控冷却 ----------
     def test_blocked_mid_run_arms_cooldown_and_exits_zero(self):
         """405 在文件上传处发生：main() 吞掉异常正常返回 → 进程退出码 0。"""
         self.write("a.txt", "aaa")
@@ -228,9 +235,9 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(self.far.calls["upload"], 1)
         self.assertIn("风控", self.log_text())
 
-    def test_blocked_at_root_escapes_main(self):
-        """同一个 405，若发生在解析源根目录时，会一路抛到模块顶层（退出码 2）。
-        也就是说：风控中止有 0 和 2 两种退出码，结论不一致。"""
+    def test_blocked_at_root_handled_in_main(self):
+        """已修复（S2）：无论 405 发生在源根目录解析还是上传中途，main() 内统一捕获：
+        写冷却、停 ticker、reason='blocked'，main() 正常返回 None。"""
         self.write("a.txt", "aaa")
 
         def boom(kind, obj):
@@ -238,8 +245,11 @@ class EngineCase(unittest.TestCase):
                 raise sd.Blocked("fake 405 Not Allowed")
 
         self.far.hook = boom
-        with self.assertRaises(sd.Blocked):
-            sd.main()
+        self.run_main()  # 内部断言 main() 返回 None（不向外抛异常）
+        self.assertTrue(os.path.exists(sd.BLOCK_FILE))
+        prog = json.load(open(sd.PROG, encoding="utf-8"))
+        self.assertFalse(prog["running"])
+        self.assertEqual(prog["reason"], "blocked")
 
     def test_cooldown_skips_whole_run(self):
         self.write("a.txt", "aaa")
@@ -258,13 +268,12 @@ class EngineCase(unittest.TestCase):
         self.assertEqual(sd.blocked_left(), 0)
 
     def test_blocked_leaves_remote_index_stale(self):
-        """KNOWN DEFECT：风控中止时直接 return，跳过了 dump_index()。
-        随后 compare.py 会在 15 分钟 TTL 内复用上一轮（可能更旧）的快照。"""
+        """已修复：风控中止也会在 finally 刷新远端索引时间戳（不再留陈旧索引）。"""
         self.write("a.txt", "aaa")
-        self.run_main()                      # 先正常跑一轮，落下一份索引
+        self.run_main()
         idx_path = os.path.join(self.tmp, "state", "remote_index.json")
         self.assertTrue(os.path.exists(idx_path))
-        old = open(idx_path, encoding="utf-8").read()
+        old_ts = json.loads(open(idx_path, encoding="utf-8").read())["ts"]
         self.write("b.txt", "bb")
 
         def boom(kind, obj):
@@ -272,11 +281,12 @@ class EngineCase(unittest.TestCase):
                 raise sd.Blocked("fake 405 Not Allowed")
 
         self.far.hook = boom
-        self.run_main()                      # 风控中止
-        self.assertEqual(open(idx_path, encoding="utf-8").read(), old,
-                         "中止时索引没有刷新（compare 会读到过期快照）")
+        time.sleep(0.01)
+        self.run_main()
+        new_d = json.loads(open(idx_path, encoding="utf-8").read())
+        self.assertGreater(new_d["ts"], old_ts, "风控中止后索引 ts 应刷新")
+        self.assertIn("index", new_d)
 
-    # ---------- 兼容/解析 ----------
     def test_target_parts_accepts_cd2_forms(self):
         self.assertEqual(sd.target_parts("cd2:/115open/NAS备份"), ["NAS备份"])
         self.assertEqual(sd.target_parts("cd2:/115open/a/b"), ["a", "b"])

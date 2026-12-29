@@ -1,3 +1,7 @@
 #!/bin/bash
-# 卸载后：数据保留在 $TRIM_PKGVAR/data（如需彻底删除请手动移除该目录）
+# 卸载后：清理本应用创建的定时任务文件，避免卸载后 cron 继续以 root 运行残留脚本
+# 用户数据目录 data/ 完整保留。
+for f in /etc/cron.d/nas2-115 /etc/cron.d/nas2-115-inc /etc/cron.d/nas2-115-self; do
+  [ -f "$f" ] && rm -f "$f" || true
+done
 exit 0

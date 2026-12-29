@@ -1,46 +1,65 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""系统状态备份：把 fnOS 应用配置 + 系统设置导出包打成一个归档，直传 115 并自动校验。
+"""系统状态备份：把 fnOS 应用配置 + 系统设置导出包打成归档，直传 115 并自动校验。
 
-设计要点（方案 A）：
-- 只备份「状态」，不搬整个快照卷；快照只用来取一致性副本
-- 产物名内嵌 sha256 前 12 位（内容寻址），重复运行幂等
-- 上传后自动校验：远端 文件名+大小、远端 sha1（若接口返回）
+可靠性约束：
+- 单实例 flock（state/.backup_system.lock，绝不删锁文件）；
+- 任何失败（含异常/风控冷却）都会如实写入 STATE（ok=False），并保留上一次成功的产物引用供 L3 回读；
+- 内容寻址幂等跳过时复用上次真实核验过的 pickcode/sha，绝不伪造 verified=True 或清空 pickcode；
+- 小文件（<=1MB）tail 即 head（tail_sha256=head_sha256），绝不用空串 sha 充数；
+- manifest 在删除 stage 前生成，与 tar 用同一套排除规则（skip_fn）和同一批根路径；
+- 系统设置导出包已超 30 天未更新（或未找到）如实标 stale=True 并发出 warn 告警（不再静默 ok）。
 """
-import hashlib, json, os, shutil, subprocess, sys, time, datetime
+import fcntl, hashlib, json, os, shutil, subprocess, sys, time, datetime
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 import doh
 doh.install()
-from p115client import P115Client
+import nasutil
+from p115client import P115Client  # noqa: F401
 from sync_direct import Api, Blocked, blocked_left, set_blocked, cfg, target_parts, CK
 
-def _act(action, msg="", lv="info"):
+
+def _act(action, msg='', lv='info'):
     try:
         import activity
-        activity.emit("sysbackup", action, msg, lv)
+        activity.emit('sysbackup', action, msg, lv)
     except Exception:
         pass
 
 
 STATE = os.path.join(ROOT, "state", "system_backup.json")
 WORK = os.path.join(ROOT, "state", "sysbak")
-SUB = "系统备份"          # 115 上 /NAS备份/系统备份/
+SUB = "系统备份"
 SNAP_ROOT = "/vol1/@snapshot/root"
+_LIVE_ROOT = "/"
+_VOL_ROOT = "/vol1"
 
-# 纳入归档的路径（相对 / ），全部是配置类，体积可控
-INCLUDE_LIVE = ["etc"]          # 不在该卷内，无法被快照
-INCLUDE_SNAP = ["@appconf", ".cache.trim-sysrestore"]  # 从最新快照读，保证一致时刻
+INCLUDE_LIVE = ["etc"]
+INCLUDE_SNAP = ["@appconf", ".cache.trim-sysrestore"]
 EXCLUDES = ["--exclude=shadow", "--exclude=shadow-", "--exclude=gshadow", "--exclude=*.sock",
             "--exclude=*.pid", "--exclude=proc", "--exclude=sys", "--exclude=dev"]
+_EXCL_NAMES = {"shadow", "shadow-", "gshadow", "proc", "sys", "dev"}
+
+
+def _manifest_skip(rel):
+    for part in str(rel or "").replace("\\", "/").split("/"):
+        if part in _EXCL_NAMES or part.endswith('.sock') or part.endswith('.pid'):
+            return True
+    return False
+
+
+def _log_file():
+    return os.path.join(ROOT, "logs", "system-%s.log" % datetime.date.today().strftime("%Y%m%d"))
 
 
 def log(msg):
     line = "[%s] %s" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
     print(line, flush=True)
     try:
-        with open(os.path.join(ROOT, "logs", "system-%s.log" % datetime.date.today().strftime("%Y%m%d")), "a", encoding="utf-8") as f:
+        os.makedirs(os.path.dirname(_log_file()), exist_ok=True)
+        with open(_log_file(), "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except Exception:
         pass
@@ -53,26 +72,12 @@ def head_tail_sha(p, n=SLICE):
     size = os.path.getsize(p)
     with open(p, "rb") as f:
         head = f.read(n)
-        tail = b""
-        if size > n:
-            f.seek(max(0, size - n))
+        if size <= n:
+            tail = head
+        else:
+            f.seek(size - n)
             tail = f.read(n)
     return (hashlib.sha256(head).hexdigest(), hashlib.sha256(tail).hexdigest(), size)
-
-
-def maybe_encrypt(path):
-    """SYSENC_PASS_FILE 存在时用 openssl 加密（口令离线保管），默认关闭"""
-    pf = os.environ.get("SYSENC_PASS_FILE", os.path.join(ROOT, "state", "sysbackup.pass"))
-    if not os.path.exists(pf):
-        return path, False
-    out = path + ".enc"
-    p = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt",
-                        "-in", path, "-out", out, "-pass", "file:" + pf],
-                       capture_output=True, text=True, timeout=600)
-    if p.returncode != 0:
-        raise RuntimeError("加密失败: " + (p.stderr or "")[-150:])
-    os.remove(path)
-    return out, True
 
 
 def sha256_file(p, chunk=1 << 20):
@@ -86,56 +91,127 @@ def sha256_file(p, chunk=1 << 20):
     return h.hexdigest()
 
 
+def sha1_file(p, chunk=1 << 20):
+    h = hashlib.sha1()
+    with open(p, "rb") as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest().upper()
+
+
+def maybe_encrypt(path):
+    pf = os.environ.get("SYSENC_PASS_FILE", os.path.join(ROOT, "state", "sysbackup.pass"))
+    if not os.path.exists(pf):
+        return path, False
+    out = path + ".enc"
+    p = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt",
+                        "-in", path, "-out", out, "-pass", "file:" + pf],
+                       capture_output=True, text=True, timeout=600)
+    if p.returncode != 0 or not os.path.exists(out):
+        raise RuntimeError("加密失败: " + (p.stderr or "")[-150:])
+    os.remove(path)
+    return out, True
+
+
 def latest_snapshot():
     try:
-        snaps = sorted(os.listdir(SNAP_ROOT))
+        snaps = [d for d in os.listdir(SNAP_ROOT)
+                 if not d.startswith(".") and os.path.isdir(os.path.join(SNAP_ROOT, d))]
+        snaps.sort()
         return os.path.join(SNAP_ROOT, snaps[-1]) if snaps else None
     except Exception:
         return None
 
 
+def _fallback_live_dir(name):
+    for base in (_VOL_ROOT, _LIVE_ROOT):
+        cand = os.path.join(base, name)
+        if os.path.isdir(cand):
+            return cand
+    return None
+
+
 def build_archive(snap):
+    """生成 (archive_path, sha256_digest, manifest_path, encrypted)。"""
     os.makedirs(WORK, exist_ok=True)
-    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M")
-    raw = os.path.join(WORK, "sysconfig-%s.tar.zst" % ts)
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    raw = os.path.join(WORK, "sysconfig-%s-%d.tar.zst" % (ts, os.getpid()))
     stage = os.path.join(WORK, "stage")
     shutil.rmtree(stage, ignore_errors=True)
     os.makedirs(stage, exist_ok=True)
-    snap_paths = []
-    for name in INCLUDE_SNAP:
-        src = os.path.join(snap, name) if snap else None
-        if src and os.path.exists(src):
+    man = os.path.join(WORK, os.path.basename(raw).replace('.tar.zst', '.manifest.jsonl.zst'))
+    try:
+        staged = []
+        for name in INCLUDE_SNAP:
+            snap_src = os.path.join(snap, name) if snap else None
+            src = snap_src if (snap_src and os.path.isdir(snap_src)) else _fallback_live_dir(name)
+            if not src:
+                log('警告：快照与线上都找不到配置目录 %s，本轮归档不含该项' % name)
+                continue
             dst = os.path.join(stage, name)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            subprocess.run(["cp", "-a", src, dst], timeout=300)
-            snap_paths.append(name)
-        else:  # 快照里没有就退回线上
-            snap_paths.append("vol1/" + name)
-    cmd = ["tar", "-C", stage, "--use-compress-program=zstd -3 -T0", "-cf", raw] + EXCLUDES
-    cmd += snap_paths
-    cmd += ["-C", "/"] + INCLUDE_LIVE
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-    if p.returncode != 0:
-        raise RuntimeError("tar 失败: " + (p.stderr or "")[-200:])
+            p = subprocess.run(["cp", "-a", src, dst], capture_output=True, text=True, timeout=600)
+            if p.returncode != 0:
+                raise RuntimeError("复制配置失败 %s: %s" % (src, (p.stderr or "")[-150:]))
+            staged.append(name)
+        cmd = ["tar", "--use-compress-program=zstd -3 -T0", "-cf", raw] + list(EXCLUDES)
+        cmd += ["-C", stage] + staged
+        live_present = [n for n in INCLUDE_LIVE if os.path.isdir(os.path.join(_LIVE_ROOT, n))]
+        if live_present:
+            cmd += ["-C", _LIVE_ROOT] + live_present
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        if p.returncode != 0 or not os.path.exists(raw) or os.path.getsize(raw) == 0:
+            raise RuntimeError("tar 打包失败(rc=%s): %s" % (p.returncode, (p.stderr or "")[-200:]))
+        import manifest
+        mroots = [(stage, '')] + [(os.path.join(_LIVE_ROOT, n), n + '/') for n in live_present]
+        cnt = manifest.build(man, mroots, skip_fn=_manifest_skip)
+        log('清单 %d 条（与 tar 同源排除规则）' % cnt)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
     digest = sha256_file(raw)
     final = os.path.join(WORK, "sysconfig-%s-%s.tar.zst" % (ts, digest[:12]))
     os.replace(raw, final)
-    return final, digest
-
-
-def collect_settings(snap):
-    """系统设置导出包（.bin），优先取快照里的副本"""
-    out = []
-    for base in ([os.path.join(snap, ".cache.trim-sysrestore", "export")] if snap else []) + \
-                ["/vol1/.cache.trim-sysrestore/export"]:
+    man_final = os.path.join(WORK, os.path.basename(final).replace('.tar.zst', '.manifest.jsonl.zst'))
+    os.replace(man, man_final)
+    # 清理本地历史归档/清单，各保留最近 3 个（L3 回读从 115 拉取）
+    for suf in ('.tar.zst', '.manifest.jsonl.zst'):
         try:
-            for n in sorted(os.listdir(base)):
+            olds = sorted([f for f in os.listdir(WORK) if f.startswith("sysconfig-") and f.endswith(suf)])
+            for f in olds[:-3]:
+                try:
+                    os.unlink(os.path.join(WORK, f))
+                except OSError:
+                    pass
+        except Exception:
+            pass
+    final, encrypted = maybe_encrypt(final)
+    return final, digest, man_final, encrypted
+
+
+def collect_settings(snap, max_items=5):
+    """系统设置导出包（.bin），去重后只取最新 max_items 个，避免历史导出包无限全量重传。"""
+    found = {}
+    bases = [os.path.join(snap, ".cache.trim-sysrestore", "export")] if snap else []
+    bases.append(os.path.join(_VOL_ROOT, ".cache.trim-sysrestore", "export"))
+    for base in bases:
+        try:
+            for n in os.listdir(base):
+                if not (n.endswith('.bin') or n.endswith('.tar.gz')):
+                    continue
                 fp = os.path.join(base, n)
-                if os.path.isfile(fp) and n not in [x[0] for x in out]:
-                    out.append((n, fp))
+                if not os.path.isfile(fp) or n in found:
+                    continue
+                try:
+                    mt = os.path.getmtime(fp)
+                except OSError:
+                    continue
+                found[n] = (mt, fp)
         except Exception:
             continue
-    return out
+    top = sorted(found.items(), key=lambda kv: (-kv[1][0], kv[0]))[:max_items]
+    return sorted([(n, fp) for n, (_mt, fp) in top], key=lambda x: x[0])
 
 
 def ensure_dir(api, parts):
@@ -143,10 +219,12 @@ def ensure_dir(api, parts):
     for name in parts:
         found = None
         for it in api.items(pid):
-            if it["n"] == name and it.get("cid"):
+            if it.get("n") == name and it.get("cid") and it.get("s") is None:
                 found = int(it["cid"])
                 break
         pid = found if found else api.mkdir(pid, name)
+        if not pid:
+            raise RuntimeError("无法确保 115 目录存在：%s" % name)
     return pid
 
 
@@ -154,130 +232,210 @@ def upload_and_verify(api, client, path, name, pid):
     r = client.upload_file(path, pid=pid, filename=name)
     ok = bool((r or {}).get("state"))
     size = os.path.getsize(path)
-    local_sha1 = ""
-    try:
-        local_sha1 = subprocess.run(["sha1sum", path], capture_output=True, text=True, timeout=120).stdout.split()[0].upper()
-    except Exception:
-        pass
+    local_sha1 = sha1_file(path)
     remote = None
     for it in api.items(pid):
-        if it["n"] == name:
-            remote = it
-            break
-    got_size = int(remote.get("s") or -1) if remote else -1
-    got_sha = (remote.get("sha") or "").upper() if remote else ""
+        if it.get("n") == name and it.get("s") is not None:
+            if remote is None or int(it.get('s') or -2) == size:
+                remote = it
+            if int(it.get("s") or -1) == size:
+                break
+    got_size = int(remote.get("s") or 0) if remote else -1
+    got_sha = str((remote.get("sha") or "")).upper() if remote else ""
     head_sha, tail_sha, _ = head_tail_sha(path)
-    verified = ok and got_size == size and (not local_sha1 or not got_sha or got_sha == local_sha1)
-    return {"name": name, "size": size, "sha1": local_sha1, "remote_size": got_size,
-            "remote_sha1": got_sha, "upload_ok": ok, "verified": verified,
-            "head_sha256": head_sha, "tail_sha256": tail_sha, "slice": SLICE,
-            "pickcode": (remote or {}).get("pc", "")}
+    pc = (remote or {}).get("pc") or ""
+    verified = bool(ok and remote is not None and got_size == size and pc and
+                    (not got_sha or got_sha == local_sha1))
+    rec = {'name': name, 'size': size, 'sha1': local_sha1, 'remote_size': got_size,
+           'remote_sha1': got_sha, 'upload_ok': ok, 'verified': verified,
+           'head_sha256': head_sha, 'tail_sha256': tail_sha, 'slice': SLICE, 'pickcode': pc}
+    if not verified:
+        why = []
+        if not ok: why.append('接口返回失败')
+        if remote is None: why.append('远端找不到同名文件')
+        elif got_size != size: why.append('远端大小不符(%d!=%d)' % (got_size, size))
+        if got_sha and got_sha != local_sha1: why.append('远端sha1不一致')
+        if not pc: why.append('缺少pickcode')
+        rec['err'] = '；'.join(why) or '未通过核验'
+    return rec
 
 
-def main():
+def _load_prev():
+    try:
+        with open(STATE, encoding='utf-8') as f:
+            d = json.load(f)
+            return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_state(d):
+    d['ts_epoch'] = time.time()
+    d.setdefault('ts', datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+    nasutil.atomic_write_json(STATE, d, indent=1)
+
+
+def _reuse_unchanged(prev, name, size, api, pid):
+    """幂等跳过时复用上次已核验的 pickcode 等字段，并实时确认远端同名同尺寸文件仍在。"""
+    cand = None
+    for a in prev.get('artifacts') or []:
+        if isinstance(a, dict) and a.get('name') == name:
+            cand = a
+            break
+    if not cand or not cand.get('pickcode') or not cand.get('verified'):
+        return None
+    try:
+        items = api.items(pid)
+    except Exception:
+        return None
+    remote = next((it for it in items if it.get('n') == name and int(it.get('s') or -1) == size), None)
+    if not remote:
+        return None
+    rec = dict(cand)
+    rec.update({'skipped': True, 'reason': '本地内容未变且远端已存在，沿用上次核验结果',
+                'size': size, 'remote_size': int(remote.get('s') or 0)})
+    return rec
+
+
+def _work():
     t0 = time.time()
     left = blocked_left()
     if left > 0:
-        log("115 风控冷却中（剩 %d 分钟），本轮跳过" % (left // 60))
-        return 0
+        msg = "115 风控冷却中（剩 %d 分钟），本轮跳过" % (left // 60)
+        log(msg)
+        prev = _load_prev()
+        prev.update({'ok': False, 'skipped': True, 'reason': msg, 'last_error': msg,
+                     'ts': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')})
+        _save_state(prev)
+        _act('系统配置备份跳过', msg, 'warn')
+        return 2
     c = cfg()
     base = target_parts(c["TARGET_ROOT"]) + [SUB]
-    api = Api(json.load(open(CK, encoding="utf-8")))
-    client = P115Client(cookies=json.load(open(CK, encoding="utf-8")))
+    api = Api(CK)
+    client = api.c
     snap = latest_snapshot()
     log("最新快照: %s" % snap)
 
     pid = ensure_dir(api, base)
     artifacts = []
-
-    archive, digest = build_archive(snap)
-    import manifest
-    stage_dir = os.path.join(WORK, "stage")
-    man = os.path.join(WORK, os.path.basename(archive).replace(".tar.zst", ".manifest.jsonl.zst"))
-    try:
-        n = manifest.build(man, [(stage_dir, ""), ("/etc", "etc/")])
-        log("清单 %d 条 → %s" % (n, os.path.basename(man)))
-    except Exception as e:
-        man = None
-        log("清单生成失败：%s" % str(e)[:100])
-    archive, encrypted = maybe_encrypt(archive)
+    prev = _load_prev()
+    archive, digest, man, encrypted = build_archive(snap)
     if encrypted:
-        log("已加密归档（openssl aes-256-cbc）")
-    log("归档完成: %s (%.1f MB) sha256=%s" % (os.path.basename(archive), os.path.getsize(archive) / 1048576.0, digest[:12]))
-    # 增量：内容与上次完全一致就不重复上传（产物名含哈希，可幂等判断）
-    prev_sha = ""
-    try:
-        prev = json.load(open(STATE, encoding="utf-8"))
-        prev_sha = prev.get("archive_sha256") or ""
-    except Exception:
-        pass
-    if digest and digest == prev_sha:
-        log("归档内容与上次一致（sha256 %s），跳过上传" % digest[:12])
-        artifacts.append({"name": os.path.basename(archive), "size": os.path.getsize(archive),
-                          "sha1": "", "remote_size": -1, "remote_sha1": "", "upload_ok": True,
-                          "verified": True, "skipped": True, "reason": "内容未变"})
-    else:
-        artifacts.append(upload_and_verify(api, client, archive, os.path.basename(archive), pid))
+        log('已加密归档（openssl aes-256-cbc）')
+    log('归档完成: %s (%.1f MB) sha256=%s' % (os.path.basename(archive), os.path.getsize(archive) / 1048576.0, digest[:12]))
 
-    if man and os.path.exists(man):
-        artifacts.append(upload_and_verify(api, client, man, os.path.basename(man), pid))
-    for name, fp in collect_settings(snap):
-        target_name = "%s-%s" % (sha256_file(fp)[:12], name)
-        artifacts.append(upload_and_verify(api, client, fp, target_name, pid))
+    archive_name = os.path.basename(archive)
+    reused = _reuse_unchanged(prev, archive_name, os.path.getsize(archive), api, pid)
+    if reused is not None:
+        log('归档内容与上次一致且远端核验记录有效，复用 pickcode（%s）' % reused.get('pickcode'))
+        artifacts.append(reused)
+    else:
+        # 若因上次内容相同跳过加密等导致文件名带 .enc，按实际文件名匹配
+        artifacts.append(upload_and_verify(api, client, archive, archive_name, pid))
+
+    artifacts.append(upload_and_verify(api, client, man, os.path.basename(man), pid))
+    settings = collect_settings(snap)
+    for name, fp in settings:
+        target_name = '%s-%s' % (sha256_file(fp)[:12], name)
+        rec = _reuse_unchanged(prev, target_name, os.path.getsize(fp), api, pid)
+        artifacts.append(rec if rec is not None else upload_and_verify(api, client, fp, target_name, pid))
 
     newest = 0.0
-    for _n, fp in collect_settings(snap):
+    for _n, fp in settings:
         try:
             newest = max(newest, os.path.getmtime(fp))
-        except Exception:
+        except OSError:
             pass
     age_days = round((time.time() - newest) / 86400.0, 1) if newest else None
-    stale = bool(age_days is not None and age_days > 30)
+    stale = bool(age_days is None or age_days > 30)
 
-    bad = [a for a in artifacts if not a["verified"]]
-    data = {"ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "snapshot": snap, "target": "/" + "/".join(base),
-            "artifacts": artifacts, "ok": not bad, "failed": len(bad), "archive_sha256": digest,
-            "sysrestore_age_days": age_days, "stale": stale, "encrypted": encrypted,
-            "seconds": round(time.time() - t0, 1)}
-    tmp = STATE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, STATE)
-    log("完成：%d 个产物，失败 %d，设置包年龄 %s 天%s，用时 %.1fs" % (
-        len(artifacts), len(bad), age_days, "（已过期）" if stale else "", time.time() - t0))
-    for a in artifacts:
-        log("  %-28s %8d B verified=%s" % (a["name"][:28], a["size"], a["verified"]))
+    bad = [a for a in artifacts if not a.get('verified')]
+    warnings = []
+    if stale:
+        warnings.append('系统设置导出包%s（需在飞牛系统里重新导出一次系统设置备份）' %
+                        ('未找到' if age_days is None else '已 %.1f 天未更新' % age_days))
+    data = {'ts': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'snapshot': snap, 'target': '/' + '/'.join(base),
+            'artifacts': artifacts, 'ok': not bad, 'failed': len(bad), 'archive_sha256': digest,
+            'sysrestore_age_days': age_days, 'stale': stale, 'encrypted': encrypted,
+            'warnings': warnings, 'seconds': round(time.time() - t0, 1)}
+    _save_state(data)
+    log('完成：%d 个产物，失败 %d，设置包年龄 %s 天%s，用时 %.1fs' % (
+        len(artifacts), len(bad), age_days, '（已过期）' if stale else '', time.time() - t0))
 
-    # 每周日自动做一次 L3 回读校验
-    if datetime.datetime.now().weekday() == 6 and os.environ.get("VERIFY_WEEKLY", "1") == "1":
-        try:
-            log("周日例行回读校验…")
-            v = subprocess.run([sys.executable, os.path.join(ROOT, "verify_system.py")],
-                               capture_output=True, text=True, timeout=900)
-            log("系统配置回读校验结束（退出码 %d）" % v.returncode)
+    # 每周日自动做一次 L3 回读校验（退出码非 0 如实发 warn 告警并写回 STATE.weekly_verify_ok）
+    weekly_ok = None
+    if datetime.datetime.now().weekday() == 6 and os.environ.get('VERIFY_WEEKLY', '1') == '1':
+        log('周日例行回读校验…')
+        for script, to in (('verify_system.py', 900), ('verify_image.py', 1800)):
             try:
-                v2 = subprocess.run([sys.executable, os.path.join(ROOT, "verify_image.py")],
-                                    capture_output=True, text=True, timeout=1800)
-                log("镜像回读校验结束（退出码 %d）" % v2.returncode)
+                v = subprocess.run([sys.executable, os.path.join(ROOT, script)],
+                                   capture_output=True, text=True, timeout=to)
+                log('%s 结束（退出码 %d）' % (script, v.returncode))
+                if script == 'verify_system.py':
+                    weekly_ok = (v.returncode == 0)
+                    if v.returncode != 0:
+                        warnings.append('周日系统配置回读校验失败（退出码 %d）' % v.returncode)
             except Exception as e:
-                log("镜像回读校验失败：%s" % str(e)[:120])
-        except Exception as e:
-            log("回读校验失败：%s" % str(e)[:120])
-    _act("系统配置备份完成", "%d 个产物，失败 %d" % (len(artifacts), len(bad)),
-         "info" if not bad else "warn")
+                log('%s 异常：%s' % (script, str(e)[:120]))
+                if script == 'verify_system.py':
+                    weekly_ok = False
+                    warnings.append('周日系统配置回读异常：%s' % str(e)[:80])
+        data['weekly_verify_ok'] = weekly_ok
+        data['warnings'] = warnings
+        _save_state(data)
+
+    if bad or warnings:
+        _act('系统配置备份需关注', '产物失败 %d 个；%s' % (len(bad), '；'.join(warnings) or '无'), 'warn')
+    else:
+        _act('系统配置备份完成', '%d 个产物全部通过大小/sha 核验' % len(artifacts), 'info')
     return 0 if not bad else 6
 
 
-if __name__ == "__main__":
+def main():
+    lock_path = os.path.join(os.path.dirname(os.path.abspath(STATE)), '.backup_system.lock')
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        raise SystemExit(main())
-    except Blocked as e:
-        set_blocked(int(os.environ.get("COOLDOWN_MIN", "120")))
-        log("115 风控拦截：%s（已进入冷却）" % str(e)[:100])
-        raise SystemExit(2)
-    except Exception as e:
-        import traceback
-        log("系统备份失败: %s" % str(e)[:200])
-        traceback.print_exc()
-        raise SystemExit(1)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log('已有另一个系统备份进程在运行（持有锁），本次退出（不改动状态文件）')
+            return 0
+        try:
+            return _work()
+        except Blocked as e:
+            set_blocked(int(os.environ.get('COOLDOWN_MIN', '120')))
+            log('115 风控拦截：%s（已进入冷却）' % str(e)[:100])
+            prev = _load_prev()
+            prev.update({'ok': False, 'last_error': '115 风控拦截：%s' % str(e)[:120],
+                         'ts': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')})
+            try:
+                _save_state(prev)
+            except Exception:
+                pass
+            _act('系统配置备份被风控拦截', str(e)[:100], 'error')
+            return 2
+        except Exception as e:
+            import traceback
+            log('系统备份失败: %s' % str(e)[:200])
+            traceback.print_exc()
+            prev = _load_prev()
+            prev.update({'ok': False, 'last_error': str(e)[:200],
+                         'ts': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')})
+            try:
+                _save_state(prev)
+            except Exception:
+                pass
+            _act('系统配置备份失败', str(e)[:100], 'error')
+            return 1
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

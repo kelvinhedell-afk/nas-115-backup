@@ -1,495 +1,596 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""核对本地源目录与 115 备份目录（115 官方接口，按目录批量并发比对）
+"""核对 NAS 本地目录与 115 云端文件列表（数量 + 大小 + 远端 sha 可用时比 sha）。
 
-相比旧版：
-- 每个远程目录只请求一次（旧版为了解析子目录 cid 会把父目录再列一遍）
-- 按层级并发（默认 2 线程，受 115 接口 0.35s 间隔限制），网络等待重叠
-- 失败自动重试 + 退避
-
-实时进度：把「现在到哪一步 / 哪个文件 / 还剩多久」写进
-state/compare_progress.json（界面 2 秒拉一次），并在 state/activity.jsonl
-留下开始 / 阶段切换 / 心跳 / 完成 / 中止等活动记录。
+可信度铁律：
+1. 永远以本轮实时读取的 115 目录列表为准，绝不直接采信 sync 自述的 remote_index.json 快照
+   （否则「本地删了/云端没传上，但 sync 自述有」会被误判为一致）。
+2. 只统计普通非软链接文件（与 sync_direct.py 完全一致），软链接/FIFO/socket 不计入也不误报缺失。
+3. counts.missing / counts.differ 永远是真实完整计数；明细列表最多 500 条，截断时 truncated=True，
+   调用方用 counts 拿总数、用 truncated 判断明细是否不全。
+4. 机器可判结论：item.ok / item.failed / item.verdict 与顶层 ok；done 表示核对流程是否跑完
+   （远端没有目录但本地文件数已查清 = done=True, ok=False；被风控打断 = done=False, blocked=True）。
+5. main() 返回 None；进程退出码由 __main__ 读 OUT 决定：0 一致 / 3 有差异 / 2 风控 / 1 异常或未跑完。
+6. 所有派生状态文件（compare_progress.json / .compare.lock）跟随 OUT 所在目录，保证测试隔离。
 """
-import fnmatch, json, os, sys, time, datetime
+import fcntl
+import json
+import os
+import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, ROOT)
-import doh
-doh.install()
-import activity
-from sync_direct import Api, Blocked, blocked_left, set_blocked, cfg, target_parts, CK
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from sync_direct import (  # noqa: E402
+    Api, Blocked, cfg, target_parts, CK, blocked_left, set_blocked, log, sha1_file,
+)
+import nasutil  # noqa: E402
 
+ROOT = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(ROOT, "state", "compare.json")
 PRG = os.path.join(ROOT, "state", "compare_progress.json")
-WORKERS = int(os.environ.get("CMP_WORKERS", "2"))
-SRC = "compare"
+CK = CK
+WORKERS = max(1, min(4, int(os.environ.get("CMP_WORKERS", "2") or 2)))
+CMP_SNAPSHOT_TTL = int(os.environ.get("CMP_SNAPSHOT_TTL", "0") or 0)  # 保留兼容参数；不再用快照替代实时核对
+DETAIL_LIMIT = 500
+LAST_EXIT = None
 
 PHASE_LABEL = {
-    "start": "准备核对",
-    "walk": "扫描本地文件",
-    "resolve": "读取 115 目录结构",
-    "compare": "逐个文件比对",
-    "done": "核对完成",
-    "blocked": "115 风控中止",
-    "aborted": "已中止",
+    "start": "准备中", "walk": "扫描本地目录", "resolve": "读取云端目录",
+    "compare": "逐文件比对", "done": "已完成", "aborted": "已中止",
+    "blocked": "风控中止", "error": "核对异常",
 }
 
 
-def hms(sec):
-    try:
-        sec = int(sec)
-    except Exception:
-        return "—"
-    if sec < 60:
-        return "%d 秒" % sec
-    if sec < 3600:
-        return "%d 分 %d 秒" % (sec // 60, sec % 60)
-    return "%d 时 %d 分" % (sec // 3600, (sec % 3600) // 60)
+def _state_dir():
+    return os.path.dirname(os.path.abspath(OUT)) or os.path.join(ROOT, "state")
+
+
+def _prg_path():
+    return os.path.join(_state_dir(), "compare_progress.json")
+
+
+def cfg_excludes(c):
+    import re
+    return [x.strip() for x in re.split(r"[,\s]+", c.get("EXCLUDES", "") or "") if x.strip()]
+
+
+class Excluder:
+    def __init__(self, patterns):
+        import fnmatch as _fn
+        self.fn = _fn
+        self.pats = [p.rstrip("/") for p in patterns if p]
+        self.self_roots = {os.path.realpath(os.path.dirname(os.path.abspath(__file__)))}
+        if os.path.isdir("/vol1/@appdata/nas2-115"):
+            self.self_roots.add(os.path.realpath("/vol1/@appdata/nas2-115"))
+
+    def skip_name(self, rel):
+        b = str(rel or "").replace("\\", "/").strip("/")
+        if not b or b == ".":
+            return False
+        segs = b.split("/")
+        for p in self.pats:
+            p = p.strip()
+            if p.startswith("./"):
+                p = p[2:]
+            if "/" in p:
+                if b == p or b.startswith(p + "/"):
+                    return True
+            else:
+                for seg in segs:
+                    if seg == p:
+                        return True
+                    if ("*" in p or "?" in p) and self.fn.fnmatch(seg, p):
+                        return True
+        return False
+
+    def is_self(self, full):
+        try:
+            rp = os.path.realpath(full)
+        except Exception:
+            return False
+        return any(rp == sr or rp.startswith(sr + os.sep) for sr in self.self_roots)
+
+
+def is_skip(name):
+    """兼容外部调用（默认排除规则）。"""
+    return Excluder(cfg_excludes(cfg())).skip_name(name)
 
 
 class Progress:
-    """把核对进度写成机器可读的 JSON，供 WebUI 实时刷新。"""
-
-    def __init__(self, src_n=1):
-        self.started = time.time()
-        self.last_write = 0.0
-        self.last_beat = 0.0
+    def __init__(self, files_total=0):
+        self.lock = threading.Lock()
         self.d = {
-            "ts": "", "running": True, "phase": "start", "phase_label": PHASE_LABEL["start"],
-            "src": "", "src_i": 0, "src_n": max(1, int(src_n or 1)), "current": "",
+            "running": True, "ts": time.time(), "start_ts": time.time(),
+            "phase": "start", "phase_label": PHASE_LABEL["start"], "msg": "",
+            "pct": 0.0, "elapsed": 0, "eta": 0,
             "walk_dirs": 0, "walk_files": 0,
-            "dirs_total": 0, "dirs_done": 0,
-            "list_total": 0, "list_done": 0,
-            "files_total": 0, "files_done": 0,
+            "list_done": 0, "list_total": 0, "dirs_total": 0,
+            "files_done": 0, "files_total": int(files_total or 0),
             "counts": {"match": 0, "missing": 0, "differ": 0},
-            "elapsed": 0.0, "eta": None, "pct": 0.0, "msg": "",
-            "phase_started": time.time(),
+            "current": "", "src": "", "src_i": 0, "src_n": 0,
         }
-        self.write(force=True)
+        self._last_write = 0.0
 
-    def set_pct(self, inner):
-        n = max(1, int(self.d.get("src_n") or 1))
-        i = max(1, int(self.d.get("src_i") or 1))
-        inner = max(0.0, min(1.0, float(inner or 0)))
-        self.d["pct"] = round(min(1.0, ((i - 1) + inner) / n), 4)
+    def update(self, min_interval=0.4, **kw):
+        with self.lock:
+            self.d.update(kw)
+            self.d["ts"] = time.time()
+            self.d["elapsed"] = int(time.time() - self.d["start_ts"])
+            now = time.time()
+            if now - self._last_write < min_interval and self.d.get("running"):
+                return
+            self._last_write = now
+            self._write_unlocked()
 
-    def frac(self, done, total):
+    def finish(self, phase, msg="", pct=None):
+        with self.lock:
+            self.d.update({
+                "running": False, "phase": phase, "phase_label": PHASE_LABEL.get(phase, phase),
+                "msg": msg, "eta": 0, "ts": time.time(),
+                "elapsed": int(time.time() - self.d["start_ts"]),
+            })
+            if pct is not None:
+                self.d["pct"] = pct
+            self._last_write = time.time()
+            self._write_unlocked()
+
+    def _write_unlocked(self):
         try:
-            total = float(total or 0)
-            done = float(done or 0)
-        except Exception:
-            return 0.0
-        if total <= 0:
-            return 0.0
-        return done / total
-
-    def calc_eta(self, done, total):
-        ps = self.d.get("phase_started") or self.started
-        el = time.time() - ps
-        try:
-            done = float(done); total = float(total)
-        except Exception:
-            return None
-        if done < 3 or total <= done or el < 2:
-            return None
-        rate = done / el
-        if rate <= 0:
-            return None
-        return int((total - done) / rate)
-
-    def phase(self, ph, **kw):
-        self.d.update(kw)
-        self.d["phase"] = ph
-        self.d["phase_label"] = PHASE_LABEL.get(ph, ph)
-        self.d["phase_started"] = time.time()
-        self.write(force=True)
-
-    def update(self, force=False, **kw):
-        self.d.update(kw)
-        self.d["elapsed"] = round(time.time() - self.started, 1)
-        self.write(force=force)
-
-    def beat(self, every=120):
-        """长任务心跳：每 2 分钟往活动流写一条，活动流里能看出它在动。"""
-        t = time.time()
-        if t - self.last_beat < every:
-            return
-        self.last_beat = t
-        d = self.d
-        msg = "进度 %d%% · %s" % (int((d.get("pct") or 0) * 100), d.get("phase_label") or "")
-        if d.get("phase") == "compare" and d.get("files_total"):
-            msg += " · 已比对 %d/%d 个文件" % (d.get("files_done") or 0, d.get("files_total") or 0)
-        elif d.get("phase") == "resolve" and (d.get("list_total") or d.get("dirs_total")):
-            msg += " · 已读 %d/%d 个目录" % (d.get("list_done") or d.get("dirs_done") or 0,
-                                            d.get("list_total") or d.get("dirs_total") or 0)
-        if d.get("eta"):
-            msg += " · 预计还需 " + hms(d["eta"])
-        if d.get("current"):
-            msg += " · " + str(d["current"])[-90:]
-        activity.emit(SRC, "核对进行中", msg, "info")
-
-    def write(self, force=False):
-        t = time.time()
-        if not force and t - self.last_write < 0.5:
-            return
-        self.last_write = t
-        self.d["ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        self.d["elapsed"] = round(t - self.started, 1)
-        try:
-            os.makedirs(os.path.dirname(PRG), exist_ok=True)
-            tmp = PRG + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.d, f, ensure_ascii=False)
-            os.replace(tmp, PRG)
+            nasutil.atomic_write_json(_prg_path(), self.d)
         except Exception:
             pass
-
-    def finish(self, phase="done", msg="", **kw):
-        self.d.update(kw)
-        self.d["running"] = False
-        self.d["phase"] = phase
-        self.d["phase_label"] = PHASE_LABEL.get(phase, phase)
-        self.d["eta"] = 0
-        if msg:
-            self.d["msg"] = str(msg)[:300]
-        self.write(force=True)
-
-
-def save(results, done=True, total=0, extra=None):
-    data = {"ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "done": done, "done_count": len(results), "total": total, "sources": results}
-    if extra:
-        data.update(extra)
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    tmp = OUT + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, OUT)
 
 
 class Index:
-    """目录索引缓存：cid -> {name: (child_cid, size)}"""
-    def __init__(self, api, workers=WORKERS):
+    """按 cid 缓存 115 目录索引（本轮核对内有效，线程安全）。
+    items 返回目录项含 s=None 与文件项 s=int；index(cid) 兼容 FakeApi 的 {name: (cid, size)}。
+    """
+    def __init__(self, api):
         self.api = api
-        self.workers = workers
         self.cache = {}
-        self.lock = {}
+        self.locks = {}
+        self.glock = threading.Lock()
         self.fetched = 0
-        self.on_get = None   # 每列完一个 115 目录回调一次，用于实时进度
+
+    def _lock_for(self, cid):
+        with self.glock:
+            if cid not in self.locks:
+                self.locks[cid] = threading.Lock()
+            return self.locks[cid]
 
     def get(self, cid):
+        cid = int(cid)
         if cid in self.cache:
             return self.cache[cid]
-        items = self.api.items(cid)
-        m = {}
-        for it in items:
-            child = int(it.get("cid") or 0)
-            size = -1 if it.get("s") is None else int(it.get("s") or 0)
-            m[it["n"]] = (child, size)
-        self.cache[cid] = m
-        self.fetched += 1
-        if self.on_get:
-            try:
-                self.on_get(self.fetched)
-            except Exception:
-                pass
-        # 每列 100 个目录打一行，慢的时候（115 限速 0.35s/次）也能在日志里看到在动
-        if self.fetched % 100 == 0:
-            print("[%s] 已列 115 目录 %d 个（接口间隔 %.2fs）" % (
-                time.strftime("%H:%M:%S"), self.fetched, self.api.gap), flush=True)
-        return m
-
-    def prefetch(self, cids):
-        todo = [c for c in cids if c not in self.cache]
-        if not todo:
-            return
-        with ThreadPoolExecutor(max_workers=self.workers) as ex:
-            list(ex.map(self.get, todo))
+        lk = self._lock_for(cid)
+        with lk:
+            if cid in self.cache:
+                return self.cache[cid]
+            raw = self.api.items(cid)
+            m = {}
+            for it in raw or []:
+                n = it.get("n") or it.get("name")
+                if not n:
+                    continue
+                c = int(it.get("cid") or it.get("id") or 0)
+                s = it.get("s")
+                if s is None and ("size" in it) and it.get("size") is not None and "s" not in it:
+                    s = it.get("size")
+                sz = -1 if s is None else int(s)
+                sha = str(it.get('sha') or it.get('sha1') or '').strip().lower()
+                if not (len(sha) == 40 and all(ch in '0123456789abcdef' for ch in sha)):
+                    sha = ''
+                m[n] = (c, sz, sha)
+            self.cache[cid] = m
+            with self.glock:
+                self.fetched += 1
+            return m
 
 
-def local_dirs(src_root, skip, cb=None):
-    """返回 {相对路径元组: [文件名...]}；cb(目录数, 文件数, 当前路径) 用于实时进度"""
+def local_files(src, excl, prg=None):
+    """扫描本地普通非软链接文件，返回 ({rel_path_posix: (size, full_path)}, 目录数, 错误列表)。"""
     out = {}
-    nd = nf = 0
-    for bd, dirs, names in os.walk(src_root):
-        dirs[:] = [d for d in dirs if not skip(d)]
-        rel = os.path.relpath(bd, src_root)
-        sub = () if rel == "." else tuple(p for p in rel.split(os.sep) if p)
-        out[sub] = names
-        nd += 1
-        nf += len(names)
-        if cb:
+    ndirs = 0
+    errs = []
+    def _onerr(e):
+        errs.append(str(e))
+    for bd, dirs, files in os.walk(src, onerror=_onerr):
+        rel_d = os.path.relpath(bd, src)
+        keep = []
+        for d in sorted(dirs):
+            r = d if rel_d == "." else rel_d.replace(os.sep, "/") + "/" + d
+            full_d = os.path.join(bd, d)
+            if excl.skip_name(r) or os.path.islink(full_d) or excl.is_self(full_d):
+                continue
+            keep.append(d)
+        dirs[:] = keep
+        ndirs += 1
+        for fn in files:
+            r = fn if rel_d == "." else rel_d.replace(os.sep, "/") + "/" + fn
+            full = os.path.join(bd, fn)
+            if excl.skip_name(r) or not nasutil.is_regular_nonlink(full):
+                continue
             try:
-                cb(nd, nf, bd)
-            except Exception:
-                pass
-    return out
+                sz = os.lstat(full).st_size
+            except OSError:
+                continue
+            out[r] = (sz, full)
+        if prg is not None and (ndirs % 50 == 0):
+            prg.update(phase="walk", walk_dirs=ndirs, walk_files=len(out), current=bd)
+    return out, ndirs, errs
+
+
+def _sha_cache_path():
+    return os.path.join(_state_dir(), 'compare_sha_cache.json')
+
+
+def _load_sha_cache():
+    try:
+        with open(_sha_cache_path(), encoding='utf-8') as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def local_sha1(full, size, cache, used):
+    try:
+        st = os.lstat(full)
+    except OSError:
+        return ''
+    rec = cache.get(full)
+    if isinstance(rec, dict) and rec.get('size') == size and rec.get('mtime_ns') == st.st_mtime_ns and rec.get('sha1'):
+        used[full] = rec
+        return rec['sha1']
+    try:
+        h = sha1_file(full)
+    except Exception:
+        return ''
+    rec = {'size': int(size), 'mtime_ns': int(st.st_mtime_ns), 'sha1': h}
+    cache[full] = rec
+    used[full] = rec
+    return h
+
+
+def save_out(data):
+    nasutil.atomic_write_json(OUT, data)
 
 
 def main():
-    t_all = time.time()
+    global LAST_EXIT
+    os.makedirs(_state_dir(), exist_ok=True)
+    lf = open(os.path.join(_state_dir(), ".compare.lock"), "w")
+    try:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lf.close()
+        log("已有另一个核对进程在运行，本次退出")
+        LAST_EXIT = 0
+        return None
+
+    c = cfg()
+    excl = Excluder(cfg_excludes(c))
+    t0 = time.time()
+    sources = [x.strip() for x in (c.get("SOURCE_DIRS") or "").replace(",", "\n").splitlines() if x.strip()]
+    prg = Progress(0)
+    prg.update(phase="start", phase_label=PHASE_LABEL["start"], msg="开始核对")
+
     left = blocked_left()
     if left > 0:
-        msg = "115 风控冷却中，还剩 %d 分钟，稍后再核对" % (left // 60)
+        data = {
+            "ts": time.strftime("%F %T"), "ts_epoch": time.time(), "done": False,
+            "blocked": True, "ok": False, "partial": False, "sources": [],
+            "note": "115 风控冷却中（剩余约 %d 分钟），本次未核对" % ((left + 59) // 60),
+            "running": False,
+        }
         try:
-            with open(OUT, "w", encoding="utf-8") as f:
-                json.dump({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "done": False,
-                           "skipped": True, "blocked": True, "msg": msg, "sources": []},
-                          f, ensure_ascii=False)
+            save_out(data)
         except Exception:
             pass
-        try:
-            p0 = Progress(1)
-            p0.finish("blocked", msg)
-        except Exception:
-            pass
-        activity.emit(SRC, "核对跳过", msg, "warn")
-        print(msg)
-        return
-    c = cfg()
-    api = Api(json.load(open(CK, encoding="utf-8")))
-    idx = Index(api)
-    base = target_parts(c["TARGET_ROOT"])
-    pats = [x for x in c["EXCLUDES"].split() if x]
-    sources = [x.strip() for x in c["SOURCE_DIRS"].splitlines() if x.strip()]
+        prg.finish("blocked", data["note"], pct=0.0)
+        log(data["note"])
+        lf.close()
+        LAST_EXIT = 2
+        return None
 
-    def skip(n):
-        return any(fnmatch.fnmatch(n, p) for p in pats)
-
-    prg = Progress(len(sources) or 1)
-    activity.emit(SRC, "开始核对",
-                  "共 %d 个源目录：%s" % (len(sources), "、".join(
-                      os.path.basename(s.rstrip("/")) or s for s in sources)), "info")
-
-    # 复用同步刚写下的远程索引（默认 15 分钟内有效），避免重复列 115
-    snap = None
-    snap_ts = 0
-    try:
-        with open(os.path.join(ROOT, "state", "remote_index.json"), encoding="utf-8") as f:
-            d = json.load(f)
-        if time.time() - float(d.get("ts") or 0) < int(os.environ.get("CMP_SNAPSHOT_TTL", "900")):
-            snap = d.get("index") or {}
-            snap_ts = float(d.get("ts") or 0)
-    except Exception:
-        snap = None
-
-    SNAP_ACC = []
     results = []
+    done_flag = True
+    blocked_flag = False
+    fatal_msg = ""
+    sha_cache = _load_sha_cache()
+    sha_used = {}
+
     try:
-        for si, src in enumerate(sources, 1):
-            t0 = time.time()
-            sname = os.path.basename(src.rstrip("/")) or src
-            item = {"src": src, "dst": "/" + "/".join(base + [sname])}
-            prg.update(force=True, src=src, src_i=si, current="", walk_dirs=0, walk_files=0,
-                       dirs_total=0, dirs_done=0, list_total=0, list_done=0,
-                       files_total=0, files_done=0,
-                       counts={"match": 0, "missing": 0, "differ": 0}, eta=None, msg="")
-            prg.set_pct(0)
+        api = Api(CK)
+        idx = Index(api)
+        root_parts = target_parts(c) or ["NAS备份"]
+
+        # 解析源根目录在远端的 cid（要求每一步都是目录 s==-1，不能把同名文件当目录）
+        root_cid = None
+        root_err = None
+        try:
+            pc = 0
+            for p in root_parts:
+                ent = idx.get(pc).get(p)
+                if not ent or ent[1] != -1 or not ent[0]:
+                    root_cid = None
+                    break
+                pc = int(ent[0])
+            root_cid = pc if root_parts else None
+        except Blocked:
+            raise
+        except Exception as e:
+            root_err = str(e)[:120]
+
+        # 先扫描全部本地目录以便给出真实 files_total / 目录总数
+        local_scans = []
+        for i, src in enumerate(sources):
             if not os.path.isdir(src):
-                item["error"] = "源目录不存在或无权限"
-                results.append(item)
-                save(results, False, len(sources))
-                activity.emit(SRC, "目录跳过", "%s：源目录不存在或无权限" % src, "warn")
+                local_scans.append((src, None, 0))
                 continue
-            lf = lb = match = differ = 0
-            missing = []
-            differ_files = []
-            err = ""
-            try:
-                root_parts = base + [sname]
-                prg.phase("walk", current=src, msg="正在扫描本地目录")
-                load = local_dirs(src, skip, cb=lambda nd, nf, cur: prg.update(
-                    walk_dirs=nd, walk_files=nf, current=cur))
-                prg.update(force=True, walk_dirs=len(load), current="")
-                # 1) 解析根目录 cid（只走父级，通常 1~2 层）
-                parent = 0
-                root_cid = None
-                for i in range(len(root_parts)):
-                    name = root_parts[i]
-                    m = idx.get(parent)
-                    if name not in m:
-                        parent = None
-                        break
-                    parent = m[name][0]
-                    if i == len(root_parts) - 1:
-                        root_cid = parent
-                if not root_cid:
-                    prg.phase("compare", current="", msg="115 上没有对应目录，全部计为待上传")
-                    for sub in sorted(load.keys()):
-                        for n in load[sub]:
-                            if skip(n):
-                                continue
-                            try:
-                                sz = os.path.getsize(os.path.join(src, *sub, n)) if sub else os.path.getsize(os.path.join(src, n))
-                            except Exception:
-                                continue
-                            lf += 1; lb += sz
-                            if len(missing) < 500:
-                                missing.append({"path": "/".join(sub + (n,)), "size": sz})
-                    item.update({"local_files": lf, "local_bytes": lb,
-                                 "counts": {"match": 0, "missing": len(missing), "differ": 0},
-                                 "new_files": missing[:500], "note": "115 上没有对应目录",
-                                 "seconds": round(time.time() - t0, 1), "error": err})
-                    results.append(item)
-                    save(results, False, len(sources))
-                    prg.set_pct(1.0)
-                    prg.update(force=True, counts={"match": 0, "missing": len(missing), "differ": 0},
-                               files_done=lf, files_total=lf)
-                    activity.emit(SRC, "目录核对完成", "%s：115 上没有这个目录，%d 个文件待上传（%.1f 秒）"
-                                  % (sname, len(missing), time.time() - t0), "warn")
-                    continue
-                # 2) 按层级解析所有子目录 cid，并并发预取索引
-                cid_of = {(): root_cid}
-                by_depth = {}
-                for sub in load:
-                    by_depth.setdefault(len(sub), []).append(sub)
-                n_subs = sum(len(v) for k, v in by_depth.items() if k > 0)
-                prg.phase("resolve", dirs_total=n_subs, dirs_done=0,
-                          list_total=n_subs, list_done=0, current="",
-                          msg=("复用 %d 秒前的同步索引" % int(time.time() - snap_ts)) if snap is not None
-                              else "逐层读取 115 目录（每个目录约 0.35 秒）")
-                idx.on_get = lambda n: (prg.update(list_done=min(n, n_subs),
-                                                   eta=prg.calc_eta(min(n, n_subs), n_subs),
-                                                   pct=prg.frac(min(n, n_subs), n_subs) * 0.25)
-                                        if n_subs else None)
-                resolved = 0
-                for depth in sorted(by_depth):
-                    if depth == 0:
-                        continue
-                    parents = sorted({s[:-1] for s in by_depth[depth]})
-                    idx.prefetch([cid_of[p] for p in parents if p in cid_of])
-                    todo = []
-                    for sub in by_depth[depth]:
-                        pid = cid_of.get(sub[:-1])
-                        if pid is None:
-                            cid_of[sub] = None
-                            resolved += 1
-                            continue
-                        ent = idx.get(pid).get(sub[-1])
-                        cid_of[sub] = ent[0] if ent else None
-                        if ent:
-                            todo.append(cid_of[sub])
-                        resolved += 1
-                    idx.prefetch(todo)
-                    prg.update(dirs_done=min(resolved, n_subs), current="/".join(
-                        ("",) + (by_depth[depth][-1] if by_depth[depth] else ())),
-                        eta=prg.calc_eta(resolved, n_subs))
-                    prg.set_pct(prg.frac(resolved, n_subs) * 0.25)
-                    prg.beat()
-                # 3) 比对
-                files_total = sum(len([n for n in names if not skip(n)]) for names in load.values())
-                prg.phase("compare", files_total=files_total, files_done=0, current="",
-                          msg="逐个文件比对大小", pct=round((si - 1) / max(1, len(sources)) + 0.25 / max(1, len(sources)), 4))
-                done_n = 0
-                for sub, names in load.items():
-                    cid = cid_of.get(sub)
-                    key = "/".join(base + [sname] + list(sub))
-                    if snap is not None and key in snap:
-                        rmap = {k: (0, v) for k, v in snap[key].items()}
-                    else:
-                        rmap = idx.get(cid) if cid else {}
-                    for n in names:
-                        if skip(n):
-                            continue
-                        rel = "/".join(sub + (n,))
-                        path = os.path.join(src, *sub, n) if sub else os.path.join(src, n)
-                        try:
-                            sz = os.path.getsize(path)
-                        except Exception:
-                            continue
-                        lf += 1; lb += sz
-                        done_n += 1
-                        ent = rmap.get(n)
-                        if ent is None:
-                            missing.append({"path": rel, "size": sz})
-                        elif ent[1] == sz:
-                            match += 1
-                        else:
-                            differ += 1
-                            if len(differ_files) < 500:
-                                differ_files.append({"path": rel,
-                                                     "local": sz, "remote": ent[1]})
-                        prg.update(files_done=done_n, current=rel,
-                                   counts={"match": match, "missing": len(missing), "differ": differ},
-                                   eta=prg.calc_eta(done_n, files_total))
-                        prg.set_pct(0.25 + prg.frac(done_n, files_total) * 0.75)
-                        prg.beat()
-            except Blocked as e:
-                set_blocked(int(os.environ.get("COOLDOWN_MIN", "120")))
-                err = "115 风控：" + str(e)[:60] + "（已进入冷却，稍后自动重试）"
-                item.update({"local_files": lf, "local_bytes": lb,
-                             "counts": {"match": match, "missing": len(missing), "differ": differ},
-                             "new_files": missing[:500], "differ_files": differ_files[:500], "errors": [],
-                             "seconds": round(time.time() - t0, 1), "error": err})
-                results.append(item)
-                save(results, False, len(sources), {"blocked": True, "partial": True})
-                prg.finish("blocked", err)
-                activity.emit(SRC, "核对中止", err, "err")
-                print(json.dumps({"blocked": True, "msg": err}, ensure_ascii=False))
-                return
-            except Exception as e:
-                err = str(e)[:200]
-            item.update({"local_files": lf, "local_bytes": lb,
-                         "counts": {"match": match, "missing": len(missing), "differ": differ},
-                         "new_files": missing[:500], "differ_files": differ_files[:500], "errors": [],
-                         "seconds": round(time.time() - t0, 1), "error": err})
-            try:
-                SNAP_ACC.append((src, cid_of, base, load))
-            except Exception:
-                pass
+            lfmap, ndirs, lerrs = local_files(src, excl, prg=prg)
+            local_scans.append((src, lfmap, ndirs, lerrs))
+        total_local_files = sum(len(m or {}) for _s, m, _n, _e in local_scans)
+        total_local_dirs = sum(n for _s, _m, n, _e in local_scans)
+        prg.update(phase="resolve", walk_dirs=total_local_dirs, walk_files=total_local_files,
+                   files_total=total_local_files, list_total=max(1, len(sources)), list_done=0,
+                   dirs_total=total_local_dirs)
+
+        for si, (src, lfmap, ndirs, lerrs) in enumerate(local_scans):
+            src_bn = os.path.basename(src.rstrip("/")) or "root"
+            base_parts = root_parts + [src_bn]
+            base_label = "/".join(base_parts)
+            item = {
+                "src": src, "target": "115open/" + base_label, "cid": 0,
+                "local_files": len(lfmap or {}) if lfmap is not None else 0,
+                "local_bytes": sum(v[0] for v in (lfmap or {}).values()),
+                "counts": {"match": 0, "missing": 0, "differ": 0},
+                "new_files": [], "differ_files": [],
+                "truncated": False, "done": False, "ok": False, "failed": 0, "verdict": "error",
+                "error": "", "note": "", "seconds": 0,
+            }
             results.append(item)
-            save(results, False, len(sources))
-            prg.set_pct(1.0)
-            prg.update(force=True, files_done=lf, current="")
-            activity.emit(SRC, "目录核对完成",
-                          "%s：匹配 %d / 待上传 %d / 大小不一致 %d（%.1f 秒）%s"
-                          % (sname, match, len(missing), differ, time.time() - t0,
-                             ("，" + err) if err else ""),
-                          "warn" if (err or missing or differ) else "info")
-        # 本次若走了真实接口，就把索引写成快照，下一轮核对可直接复用
-        if snap is None:
+            st_src = time.time()
+            prg.update(src=src, src_i=si + 1, src_n=len(sources))
+
+            if lfmap is None:
+                item["error"] = "本地源目录不存在或不可读"
+                item["note"] = item["error"]
+                item["seconds"] = round(time.time() - st_src, 2)
+                done_flag = False
+                prg.update(list_done=si + 1)
+                continue
+
+            if lerrs:
+                item["local_errors"] = len(lerrs)
+                item["error"] = "%d 个本地目录读取失败，无法给出可信结论: %s" % (len(lerrs), lerrs[0][:120])
+                item["note"] = item["error"]
+                item["done"] = False
+                item["ok"] = False
+                item["verdict"] = "error"
+                item["seconds"] = round(time.time() - st_src, 2)
+                done_flag = False
+                prg.update(list_done=si + 1)
+                continue
+
+            if root_cid is None:
+                # 远端连备份根目录都没有：本地全部文件都是待上传（真实全量计数）
+                for r, (sz, _f) in sorted(lfmap.items()):
+                    item["counts"]["missing"] += 1
+                    if len(item["new_files"]) < DETAIL_LIMIT:
+                        item["new_files"].append({"path": r, "size": sz})
+                    item["failed"] += 1
+                item["truncated"] = item["counts"]["missing"] > len(item["new_files"])
+                item["note"] = "云端备份根目录不存在（尚未同步到该位置），全部 %d 个本地文件待上传" % len(lfmap)
+                if root_err:
+                    item["note"] += "；读取根目录出错：" + root_err
+                    item["error"] = root_err
+                item["done"] = not bool(root_err)
+                item["ok"] = False
+                item["verdict"] = "error" if item["error"] else "diff"
+                item["seconds"] = round(time.time() - st_src, 2)
+                if root_err:
+                    done_flag = False
+                prg.update(list_done=si + 1, files_done=prg.d.get("files_done", 0) + len(lfmap),
+                           counts=dict(item["counts"]))
+                save_out({
+                    "ts": time.strftime("%F %T"), "ts_epoch": time.time(),
+                    "done": False, "partial": True, "blocked": False, "ok": False,
+                    "sources": results, "running": True,
+                })
+                continue
+
+            # 收集远端文件映射（相对于源目录的 rel -> size）；只把 s==-1 当目录
+            remote_files = {}
             try:
-                out_idx = {}
-                for src, cid_of, base_, load_ in SNAP_ACC:
-                    for sub in load_.keys():
-                        cid = cid_of.get(sub)
-                        if not cid:
+                # 解析该源根目录远端 cid（不存在则 remote_files 为空）
+                pc = root_cid
+                src_remote_cid = None
+                src_missing = False
+                for p in base_parts[len(root_parts):]:
+                    ent = idx.get(pc).get(p)
+                    if not ent or ent[1] != -1 or not ent[0]:
+                        src_missing = True
+                        break
+                    pc = int(ent[0])
+                if not src_missing:
+                    src_remote_cid = pc
+                    item["cid"] = src_remote_cid
+
+                queue = [(src_remote_cid, "")] if src_remote_cid else []
+                dirs_seen = 0
+                while queue:
+                    cid_q, rel_q = queue.pop(0)
+                    dirs_seen += 1
+                    m = idx.get(cid_q)
+                    prg.update(current=(rel_q or src_bn),
+                               msg="已读取云端目录 %d 个" % dirs_seen)
+                    for n, ent in m.items():
+                        r = (rel_q + "/" + n) if rel_q else n
+                        if excl.skip_name(r):
                             continue
-                        key = "/".join(base_ + [os.path.basename(src.rstrip("/"))] + list(sub))
-                        m = idx.cache.get(cid) or {}
-                        out_idx[key] = {k: v[1] for k, v in m.items()}
-                if out_idx:
-                    tmp = os.path.join(ROOT, "state", "remote_index.json") + ".tmp"
-                    with open(tmp, "w", encoding="utf-8") as f:
-                        json.dump({"ts": time.time(), "index": out_idx}, f, ensure_ascii=False)
-                    os.replace(tmp, os.path.join(ROOT, "state", "remote_index.json"))
-            except Exception:
-                pass
-        secs = round(time.time() - t_all, 1)
-        save(results, True, len(sources), {"seconds": secs})
-        tot = {"match": 0, "missing": 0, "differ": 0, "err": 0}
+                        if ent[1] == -1 and ent[0]:
+                            queue.append((int(ent[0]), r))
+                        elif ent[1] != -1:
+                            remote_files[r] = (int(ent[1]), ent[2] if len(ent) > 2 else "")
+            except Blocked:
+                raise
+            except Exception as e:
+                item["error"] = "读取云端目录失败: %s" % str(e)[:120]
+                item["note"] = item["error"]
+                item["done"] = False
+                item["ok"] = False
+                item["seconds"] = round(time.time() - st_src, 2)
+                done_flag = False
+                prg.update(list_done=si + 1)
+                continue
+
+            # 逐文件比对
+            match = missing = differ = 0
+            done_n = 0
+            for r, (lsz, _f) in sorted(lfmap.items()):
+                if r in remote_files:
+                    rsz, rsha = remote_files[r]
+                    same = (rsz == lsz)
+                    if same and rsha:
+                        lsha = local_sha1(_f, lsz, sha_cache, sha_used)
+                        same = bool(lsha) and (lsha == rsha)
+                    if same:
+                        match += 1
+                    else:
+                        differ += 1
+                        if len(item["differ_files"]) < DETAIL_LIMIT:
+                            item["differ_files"].append({"path": r, "local": lsz, "remote": rsz})
+                else:
+                    missing += 1
+                    if len(item["new_files"]) < DETAIL_LIMIT:
+                        item["new_files"].append({"path": r, "size": lsz})
+                done_n += 1
+                if done_n % 50 == 0 or done_n == len(lfmap):
+                    prev_checked = sum(x["counts"]["match"] + x["counts"]["missing"] + x["counts"]["differ"]
+                                       for x in results[:-1])
+                    checked_now = prev_checked + done_n
+                    eta = 0
+                    if total_local_files and checked_now >= 20 and checked_now < total_local_files:
+                        rate_f = checked_now / max(0.001, time.time() - t0)
+                        eta = int((total_local_files - checked_now) / rate_f) if rate_f > 0 else 0
+                    prg.update(
+                        phase="compare", files_done=checked_now, files_total=total_local_files,
+                        pct=(min(1.0, float(checked_now) / total_local_files) if total_local_files else 1.0),
+                        current=(src_bn + "/" + r),
+                        counts={"match": sum(x["counts"]["match"] for x in results[:-1]) + match,
+                                "missing": sum(x["counts"]["missing"] for x in results[:-1]) + missing,
+                                "differ": sum(x["counts"]["differ"] for x in results[:-1]) + differ},
+                        eta=eta,
+                    )
+
+            item["counts"] = {"match": match, "missing": missing, "differ": differ}
+            item["failed"] = missing + differ
+            item["truncated"] = (missing > len(item["new_files"])) or (differ > len(item["differ_files"]))
+            item["done"] = True
+            item["ok"] = (item["failed"] == 0)
+            item["verdict"] = "pass" if item["ok"] else "diff"
+            item["seconds"] = round(time.time() - st_src, 2)
+            if missing and root_parts and not remote_files and not item.get("cid"):
+                item["note"] = "云端尚无该源目录，全部 %d 个本地文件待上传" % missing
+            elif missing or differ:
+                item["note"] = "一致 %d，待上传 %d，不一致 %d" % (match, missing, differ)
+            else:
+                item["note"] = "全部一致（%d 个文件）" % match
+            prg.update(files_done=min(total_local_files, sum(x["counts"]["match"] + x["counts"]["missing"] + x["counts"]["differ"] for x in results)),
+                       list_done=si + 1,
+                       pct=(min(1.0, float(sum(x["local_files"] for x in results)) / total_local_files) if total_local_files else 1.0),
+                       counts={"match": sum(x["counts"]["match"] for x in results),
+                               "missing": sum(x["counts"]["missing"] for x in results),
+                               "differ": sum(x["counts"]["differ"] for x in results)})
+            # 每完成一个源目录落一次中间结果，进程被杀/中断也能看到已完成部分
+            save_out({
+                "ts": time.strftime("%F %T"), "ts_epoch": time.time(),
+                "done": False, "partial": True, "blocked": False,
+                "ok": False, "sources": results, "running": True,
+                "note": "核对进行中（已完成 %d/%d 个源目录）" % (si + 1, len(sources)),
+            })
+
+    except Blocked as e:
+        blocked_flag = True
+        done_flag = False
+        fatal_msg = "115 风控中止核对：%s（已写入冷却）" % str(e)[:120]
+        try:
+            set_blocked(120)
+        except Exception:
+            pass
         for it in results:
-            cc = it.get("counts") or {}
-            tot["match"] += cc.get("match", 0)
-            tot["missing"] += cc.get("missing", 0)
-            tot["differ"] += cc.get("differ", 0)
-            if it.get("error"):
-                tot["err"] += 1
-        summary = "匹配 %d / 待上传 %d / 大小不一致 %d / 读取失败 %d，用时 %s" % (
-            tot["match"], tot["missing"], tot["differ"], tot["err"], hms(secs))
-        prg.finish("done", summary, pct=1.0,
-                   counts={"match": tot["match"], "missing": tot["missing"], "differ": tot["differ"]})
-        activity.emit(SRC, "核对完成", summary,
-                      "warn" if (tot["missing"] or tot["differ"] or tot["err"]) else "info")
+            if not it.get("done") and not it.get("error"):
+                it["done"] = False
+                it["ok"] = False
+                it["error"] = "风控中断，未核对完"
+                it["verdict"] = "error"
+        log(fatal_msg)
+    except Exception as e:
+        import traceback
+        done_flag = False
+        fatal_msg = "核对异常中止：%s" % str(e)[:150]
+        log(fatal_msg + "\n" + traceback.format_exc()[-800:])
     finally:
         try:
-            if prg.d.get("running"):
-                prg.finish("aborted", "核对进程异常退出（未完成）")
+            lf.close()
         except Exception:
             pass
+
+    all_ok = bool(results) and done_flag and not blocked_flag and all(x.get("ok") for x in results)
+    bad_dirs = sum(1 for x in results if x.get("error"))
+    note = fatal_msg
+    if not note:
+        tot_m = sum(x["counts"]["missing"] for x in results)
+        tot_d = sum(x["counts"]["differ"] for x in results)
+        tot_ok = sum(x["counts"]["match"] for x in results)
+        note = ("核对完成：匹配 %d，待上传 %d，不一致 %d" % (tot_ok, tot_m, tot_d)) if done_flag else "核对未完成"
+        if bad_dirs:
+            note += "；%d 个目录读取失败" % bad_dirs
+
+    data = {
+        "ts": time.strftime("%F %T"), "ts_epoch": time.time(),
+        "done": bool(done_flag and not blocked_flag), "partial": (bad_dirs > 0 or (done_flag is False and bool(results))),
+        "blocked": bool(blocked_flag), "skipped": bool(blocked_flag and not results),
+        "ok": bool(all_ok), "sources": results, "note": note,
+        "elapsed": int(time.time() - t0), "running": False,
+    }
+    try:
+        save_out(data)
+    except Exception as se:
+        log("写 compare.json 失败: %s" % se)
+    LAST_EXIT = exit_code_for(data)
+    try:
+        nasutil.atomic_write_json(_sha_cache_path(), sha_used)
+    except Exception:
+        pass
+
+    end_phase = "blocked" if blocked_flag else ("done" if data["done"] else "error")
+    prg.finish(end_phase, note, pct=(1.0 if data["done"] else prg.d.get("pct", 0.0)))
+    log(note)
+    return None
+
+
+def exit_code_for(data):
+    if not isinstance(data, dict):
+        return 1
+    if data.get("blocked"):
+        return 2
+    if not data.get("done"):
+        return 1
+    return 0 if data.get("ok") else 3
 
 
 if __name__ == "__main__":
     main()
+    if LAST_EXIT is not None:
+        raise SystemExit(LAST_EXIT)
+    try:
+        with open(OUT, encoding="utf-8") as _f:
+            raise SystemExit(exit_code_for(json.load(_f)))
+    except SystemExit:
+        raise
+    except Exception:
+        raise SystemExit(1)

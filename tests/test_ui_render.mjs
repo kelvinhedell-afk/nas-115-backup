@@ -37,7 +37,7 @@ function extractFunction(name) {
   throw new Error("函数不完整：" + name);
 }
 
-const code = ["fmtSize", "fmtBytes", "currentSources", "renderCompare"].map(extractFunction).join("\n");
+const code = ["esc", "fmtSize", "fmtBytes", "currentSources", "renderCompare"].map(extractFunction).join("\n");
 
 // ---- 假 DOM ----
 function makeEnv() {
@@ -137,7 +137,7 @@ for (const c of cases) {
   }
 }
 // ---- 实时进度视图（renderCompareLive）：核对过程中必须看得出"到哪一步、预计多久" ----
-const liveCode = ["fmtSpan", "fmtNum", "renderCompareLive"].map(extractFunction).join("\n");
+const liveCode = ["esc", "fmtSpan", "fmtNum", "renderCompareLive"].map(extractFunction).join("\n");
 
 function makeLiveEnv() {
   const els = {};
@@ -207,6 +207,7 @@ for (const c of liveCases) {
 // ---- 告警卡片（renderAlerts）：等级、推送结果、未配置 token 的提示都得看得见 ----
 const alertCode = "var LVCN={debug:'调试',info:'信息',notice:'提醒',warn:'警告',error:'错误',critical:'严重'};" +
   "var LVCLR={debug:'x',info:'x',notice:'x',warn:'var(--warn)',error:'var(--err)',critical:'var(--err)'};\n" +
+  extractFunction("esc") + "\n" +
   extractFunction("renderAlerts");
 
 function makeAlertEnv() {
@@ -239,13 +240,13 @@ const alertCases = [
     name: "有告警：等级中文 + 标题 + 明细 + 推送状态都要出现",
     items: [
       { ts: "2026-12-03 20:16:25", lv: "warn", title: "本轮自动停止",
-        detail: "不在上传时间窗（01:00-06:00）内，还剩 100 个文件 / 12.3 GB 待传", queued: true },
+        detail: "不在上传时间窗（01:00-06:00）内，还剩 100 个文件 / 12.3 GB 待传", queued: true, pushed: true },
       { ts: "2026-12-03 20:20:00", lv: "error", title: "115 风控 405",
-        detail: "IP 级风控，已进入 2 小时冷却", queued: false, why: "去重（30 分钟内已推过）" },
+        detail: "IP 级风控，已进入 2 小时冷却", queued: false, pushed: false, why: "去重（30 分钟内已推过）" },
     ],
     st: { token_set: true, level: "warn", daily_max: 30, today_pushed: 1, last: "2026-12-03 20:16:26", last_ok: true },
     expect: { meta: ["已配置 token", "今日已推 1/30", "成功"],
-              list: ["警告", "本轮自动停止", "已推送", "错误", "115 风控 405", "去重"] },
+              list: ["警告", "本轮自动停止", "已交 PushPlus", "错误", "115 风控 405", "去重"] },
     expectNot: { list: ["undefined", "null"] },
   },
 ];

@@ -1,8 +1,12 @@
 #!/bin/bash
-# 升级后：确保数据目录与启动器就位，然后把服务拉起来（幂等：已在运行会跳过）
+# 升级后：只确保数据目录、软链接与启动器就位（不自行 start，由应用中心统一拉起）。
 set -u
 MAIN_DIR="$(cd "$(dirname "$0")" && pwd)"
-VARDIR="${TRIM_PKGVAR:-$(dirname "$(dirname "$MAIN_DIR")")/var}"
+VARDIR="${TRIM_PKGVAR:-/vol1/@appdata/nas2-115}"
+case "${VARDIR%/}" in
+  */nas2-115) ;;
+  *) VARDIR="/vol1/@appdata/nas2-115" ;;
+esac
+mkdir -p "$VARDIR"
 bash "$MAIN_DIR/main" prepare >> "$VARDIR/info.log" 2>&1 || true
-bash "$MAIN_DIR/main" start >> "$VARDIR/info.log" 2>&1 || true
 exit 0

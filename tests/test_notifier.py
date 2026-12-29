@@ -50,6 +50,7 @@ class NotifierCase(unittest.TestCase):
             self.sent.append({"lv": level, "title": title, "detail": detail, "kw": kw})
             return (True, "ok") if self.ok else (False, self.fail_msg)
 
+        nt.PACE_ENABLED = False
         nt.push = fake_push
 
         self._env = {k: os.environ.get(k) for k in ENV_KEYS}
