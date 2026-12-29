@@ -56,13 +56,22 @@ Claude Code / Codex / Cursor / DSH 之类，把仓库链接给它并说：
 | Python 代码 | 10,159 行 / 25 个模块 |
 | 前端 | 1,688 行（单文件，无框架、无构建） |
 | HTTP 接口 | 36 个 |
-| 离线测试 | 106 条 Python 用例 + 23 条 UI 断言（不需要真 115 账号） |
+| 离线测试 | 111 条 Python 用例 + 23 条 UI 断言（不需要真 115 账号） |
 | 人类编写代码 | **0 行** |
 
 里面也如实写了 AI 翻过的车：CD2「上传成功」其实是幻觉、22 字节的空归档、备份把自己备份成 88 GB、大文件必断在 64 MB、用子串判进程导致误杀……以及为什么最后能跑通。
 → **[docs/AI-DEVELOPED.md](docs/AI-DEVELOPED.md)：这个项目是怎么写出来的**
 
 ---
+
+## v1.4.6 更新
+
+- **修复分片上传调用方式**：`p115client` 的 `P115MultipartUpload` 内部用关键字 `url=` 调用 p115oss 的 positional-only 参数，网页版上传初始化后会报 `oss_multipart_upload_part_iter() missing 1 required positional argument: 'url_or_key'`。现已直接使用 p115oss 分片原语（初始化/列已有分片/续传分片/完成分片），并按位置传 key；断点续传会先刷新 upload_resume，再只补传剩余分片。
+
+## v1.4.5 更新
+
+- **修复快照镜像大包上传失败**：115 网页版 Cookie 接口的 `upload_file_init` 返回的是 OSS `object` 而不是 OpenAPI 的 `url`，此前导致增量/全量镜像在上传阶段报 `KeyError: 'url'`（2026-12-30 03:30 增量即因此失败）。现按网页版返回的 `object` 直接做 115 原生分片上传，断点续传、秒传与上传后尺寸+SHA1 复核均补了离线回归测试。
+- **镜像续传真正复用已打好包**：失败后点「续传上次」会复用本地增量产物与分片断点，只补传未完成的分片，并继续走完整链路更新，不会跳过清单/删除清单或污染增量链。
 
 ## v1.4.4 更新
 
@@ -149,7 +158,7 @@ cron */15   selfcheck.py    ──► 18 项自检 + 自愈 + 写活动流
 
 不想碰命令行就用这个：安装包自带 Python 3.12 与全部依赖，装完点桌面图标即用。
 
-1. 到 [Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载 `nas2-115-1.4.4.fpk`
+1. 到 [Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载 `nas2-115-1.4.6.fpk`
 2. 飞牛桌面 → **应用中心** → 右上角「**手动安装**」→ 选择这个 .fpk → 安装
 3. 装完桌面出现「**115 自动备份**」图标，点进去用 `admin` 登录
 4. **初始密码**：安装日志里会打印；也可以在 SSH 里看

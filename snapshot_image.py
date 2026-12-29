@@ -416,7 +416,16 @@ def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False):
     if not pid:
         return False, "定位远端目录失败", -1, local_sha1
 
-    from p115client.tool.upload import P115MultipartUpload
+    # 直接使用 p115oss 分片原语：P115MultipartUpload.iter_upload 用关键字 url= 调
+    # oss_multipart_upload_part_iter（其 url_or_key 为 positional-only），会抛 TypeError。
+    from p115oss import (
+        upload_file_init as _oss_upload_init,
+        upload_resume as _oss_upload_resume,
+        oss_multipart_upload_init as _mp_init,
+        oss_multipart_part_iter as _mp_parts,
+        oss_multipart_upload_part_iter as _mp_upload_parts,
+        oss_multipart_upload_complete as _mp_complete,
+    )
 
     part_mb = int(os.environ.get("IMG_PART_MB", "32") or 32)
     partsize = max(16, min(part_mb, 512)) * 1024 * 1024
@@ -445,62 +454,107 @@ def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False):
         try:
             _patch_state(stage="uploading", uploading=True, current_file=name, uploaded=0, pct=0.0,
                          upload_started=time.time(), upload_started_text=_fmt_ts())
-            u = None
-            if rec.get("url") and rec.get("upload_id"):
-                u = P115MultipartUpload(rec["url"], path, rec.get("callback") or {}, rec["upload_id"])
-            else:
-                r = P115MultipartUpload.from_path(
+            parts = []
+            if rec.get("url") and rec.get("upload_id") and rec.get("callback"):
+                key = rec["url"]
+                callback = rec.get("callback") or {}
+                upload_id = rec["upload_id"]
+                try:
+                    rr = _oss_upload_resume(callback)
+                    if isinstance(rr, dict) and rr.get("state", True) and rr.get("object"):
+                        key = rr["object"]
+                        callback = rr.get("callback") or callback
+                except Exception as e:
+                    if isinstance(e, Blocked) or _err_risk(e):
+                        raise
+                    _log("续传刷新失败，使用已保存的上传任务：%s" % str(e)[:120])
+                try:
+                    parts = sorted(list(_mp_parts(key, upload_id)),
+                                   key=lambda p: int(p.get("PartNumber") or 0))
+                except Exception as e:
+                    if isinstance(e, Blocked) or _err_risk(e):
+                        raise
+                    _log("续传分片列表读取失败（%s），重新初始化上传" % str(e)[:120])
+                    rec = {}
+                    parts = []
+                if rec:
+                    nums = [int(p.get("PartNumber") or 0) for p in parts]
+                    skip_check = sum(int(p.get("Size") or 0) for p in parts)
+                    if nums != list(range(1, len(parts) + 1)) or skip_check > size:
+                        _log("已保存的续传分片状态异常，重新初始化上传")
+                        rec = {}
+                        parts = []
+                    else:
+                        _log("断点续传：已有 %d 个分片，已传 %.2f MB" % (
+                            len(parts), skip_check / 1048576.0))
+            if not rec.get("url"):
+                # 115 网页版接口的 upload_file_init 返回 {object, callback, bucket, pickcode}，
+                # 没有 "url" 字段（那是 OpenAPI 的返回格式）。P115MultipartUpload.from_path
+                # 只适用于 OpenAPI，直接调用会在 data["url"] 处 KeyError。
+                # 这里直接调用 p115oss.upload_file_init，用 object 作为 multipart 的 key。
+                r = _oss_upload_init(
                     path, pid=pid, filename=name, filesha1=local_sha1, filesize=size,
                     user_id=getattr(client, "user_id", 0) or 0,
                     user_key=getattr(client, "user_key", "") or "")
-                if isinstance(r, dict):
-                    if r.get("state") or r.get("reuse"):
-                        uploaded_ok = True
-                        break
+                if not isinstance(r, dict) or not r.get("state"):
                     if _resp_risk(r):
                         raise Blocked("上传触发 115 风控: %s" % str(r)[:100])
-                    last_err = str(r.get("msg") or r.get("error") or r)[:160]
+                    last_err = str((r or {}).get("msg") or (r or {}).get("error") or r)[:160] if isinstance(r, dict) else str(r)[:160]
                     if attempt == tries - 1:
                         return False, "115 拒绝上传：%s" % last_err, -1, local_sha1
                     time.sleep(5)
                     continue
-                u = r
+                if r.get("reuse"):
+                    uploaded_ok = True
+                    break
+                data = r.get("data") or {}
+                key = data.get("object") or data.get("url")
+                callback = data.get("callback") or {}
+                if not key:
+                    last_err = "115 上传初始化响应缺少 object/url：%s" % str(r)[:160]
+                    if attempt == tries - 1:
+                        return False, "上传初始化异常：%s" % last_err, -1, local_sha1
+                    time.sleep(5)
+                    continue
+                upload_id = _mp_init(key)
+                if not upload_id:
+                    raise RuntimeError("115 未返回分片上传任务 id")
                 rec = {"name": name, "pid": int(pid), "size": size, "mtime_ns": mtime_ns,
-                       "partsize": partsize, "url": u.url, "callback": u.callback,
-                       "upload_id": u.upload_id, "ts": _fmt_ts()}
+                       "partsize": partsize, "url": key, "callback": callback,
+                       "upload_id": upload_id, "ts": _fmt_ts()}
                 _save_resume(rec)
 
-            prog = {"base": None, "sent": 0}
+            # 分片循环：所有 p115oss 调用均按位置传 key（url_or_key 为 positional-only）。
+            skip_size = sum(int(p.get("Size") or 0) for p in parts)
+            if skip_size:
+                _on_bytes(min(skip_size, size), size)
+            reader = _Reader(path, size, gov, on_bytes=_on_bytes, deadline=deadline, manual=manual)
+            if skip_size:
+                reader.seek(min(skip_size, size), 0)
+            sent = [0]
 
             def _rh(n):
                 n = int(n or 0)
-                if prog["base"] is None:
-                    prog["base"] = n
-                    prog["sent"] = n
-                else:
-                    prog["sent"] += n
-                _on_bytes(min(prog["sent"], size), size)
+                sent[0] += n
+                _on_bytes(min(skip_size + sent[0], size), size)
 
-            def _opener(p, skip):
-                nonlocal reader
-                rr = _Reader(path, size, gov, on_bytes=_on_bytes, deadline=deadline, manual=manual)
-                skip = int(skip or 0)
-                if skip > 0:
-                    rr.seek(skip, 0)
-                reader = rr
-                return rr
-
-            for _part in u.iter_upload(partsize=partsize, reporthook=_rh, opener=_opener):
-                pass
-            res = u.complete()
-            if getattr(u, "succeeded", False) or (isinstance(res, dict) and res.get("state")):
-                uploaded_ok = True
-                break
-            if _resp_risk(res):
-                raise Blocked("完成分片触发 115 风控: %s" % str(res)[:100])
-            last_err = str((res or {}).get("msg") or (res or {}).get("error") or res)[:160] if isinstance(res, dict) else str(res)[:160]
-            if attempt == tries - 1:
-                return False, "115 完成分片失败：%s" % last_err, -1, local_sha1
+            for _part in _mp_upload_parts(
+                    key, upload_id, reader,
+                    part_number_start=len(parts) + 1,
+                    partsize=partsize,
+                    reporthook=_rh):
+                parts.append(_part)
+            if not parts:
+                raise RuntimeError("没有任何分片上传完成")
+            res = _mp_complete(key, upload_id, parts, callback)
+            if isinstance(res, dict) and res.get("state") is False:
+                if _resp_risk(res):
+                    raise Blocked("完成分片触发 115 风控: %s" % str(res)[:100])
+                last_err = str(res.get("msg") or res.get("error") or res)[:160]
+            else:
+                last_err = ""
+            uploaded_ok = True
+            break
         except _AbortUpload:
             raise
         except Exception as e:
@@ -524,6 +578,9 @@ def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False):
     _clear_resume()
     if not uploaded_ok:
         return False, "上传未成功：%s" % (last_err or "未知原因"), -1, local_sha1
+    if last_err:
+        # 完成分片的响应不是成功状态，但可能远端已落地；继续回读由真实 size+SHA1 判定
+        _log("完成分片返回异常状态，转回读复核：%s" % last_err)
 
     # 回读远端目录复核（115 目录索引偶有数秒延迟，短重试）
     for i in range(5):
@@ -539,6 +596,8 @@ def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False):
         if i < 4:
             time.sleep(3 * (i + 1))
     _patch_state(uploading=False)
+    if last_err:
+        return False, "完成分片失败：%s；回读：%s" % (last_err, why), -1, local_sha1
     return False, why, -1, local_sha1
 
 
