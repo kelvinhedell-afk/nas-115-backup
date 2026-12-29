@@ -364,7 +364,7 @@ html[data-theme="light"] pre{background:#0f172a;color:#e2e8f0}
       <button class="pri" id="btnSys">立即备份系统</button>
       <span class="sub" id="sysMeta">还没有系统备份记录</span>
     </div>
-    <div id="sysBody" class="sub">包含：应用配置（@appconf）、系统设置导出包（.bin）、/etc 关键配置；产物名内嵌 sha256，上传后自动比对远端大小与 sha1。</div>
+    <div id="sysBody" class="sub">包含：应用配置（@appconf）、飞牛每日系统配置备份（_sysbackup/sys/restore.bin + meta.json）、/etc 关键配置；产物名内嵌 sha256，上传后自动比对远端大小与 sha1。</div>
     <div id="sysList" style="margin-top:10px"></div>
   </div>
 </section>
@@ -999,7 +999,7 @@ function renderSystem(s, v){
   if(!s || !s.ts){ $('sysMeta').textContent='还没有系统备份记录'; $('sysList').innerHTML=''; return; }
   var ok = s.ok === true;
   var txt='上次：'+s.ts+' · '+(s.artifacts||[]).length+' 个产物 · '+(ok?'全部校验通过':'有 '+(s.failed||0)+' 个未通过')+' · 用时 '+(s.seconds||0)+'s';
-  if(s.stale){ txt += ' · ⚠ 系统设置包已 '+(s.sysrestore_age_days||'?')+' 天未更新'; }
+  if(s.stale){ txt += ' · ⚠ 系统配置备份已 '+(s.sysrestore_age_days||'?')+' 天未更新'; }
   txt += ' · 加密：'+(s.encrypted?'开（openssl AES-256）':'关');
   if(v && v.ts){ txt += ' · 回读校验：'+(v.ok?'通过':'未通过')+'（'+v.ts+'）'; }
   var sp=S.snapshot_policy||{};

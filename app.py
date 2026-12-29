@@ -715,7 +715,7 @@ def health():
         add("系统配置备份", "warn", "%s 小时前运行未全部通过：%s" % (
             ("%.1f" % age_h) if age_h is not None else "?", str(sy.get("last_error") or "")[:80]))
     elif stale:
-        add("系统配置备份", "warn", "飞牛系统设置导出包已 %s 天未更新（备的是旧设置，请在系统设置重新导出）" % (
+        add("系统配置备份", "warn", "飞牛系统配置备份（_sysbackup/sys）已 %s 天未更新（飞牛每天 00:00 自动导出，请检查系统备份服务）" % (
             "%.1f" % stale_days if isinstance(stale_days, (int, float)) else "?"))
     elif age_h is not None and age_h > 36:
         add("系统配置备份", "warn", "%.1f 小时未更新" % age_h)

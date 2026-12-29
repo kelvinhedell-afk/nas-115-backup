@@ -451,7 +451,7 @@ def c6():
         add("C6", "系统配置备份", "warn", "%.1f 小时前运行，未全部通过：%s" % (age, str(last_err)[:100]))
     elif is_stale:
         add("C6", "系统配置备份", "warn",
-            "备份任务正常（%.1f 小时前），但飞牛「系统设置导出包」已 %s 天未重新导出（备的是旧设置，请在系统设置里重新导出一次）" % (
+            "备份任务正常（%.1f 小时前），但飞牛系统配置备份（_sysbackup/sys）已 %s 天未更新（飞牛每天 00:00 自动导出，请检查系统备份服务）" % (
                 age, ("%.1f" % stale_days) if isinstance(stale_days, (int, float)) else "未知"))
     elif age > 48:
         add("C6", "系统配置备份", "warn", "%.1f 小时未更新" % age)

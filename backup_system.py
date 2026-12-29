@@ -8,7 +8,8 @@
 - 内容寻址幂等跳过时复用上次真实核验过的 pickcode/sha，绝不伪造 verified=True 或清空 pickcode；
 - 小文件（<=1MB）tail 即 head（tail_sha256=head_sha256），绝不用空串 sha 充数；
 - manifest 在删除 stage 前生成，与 tar 用同一套排除规则（skip_fn）和同一批根路径；
-- 系统设置导出包已超 30 天未更新（或未找到）如实标 stale=True 并发出 warn 告警（不再静默 ok）。
+ - 系统设置导出包优先读取飞牛每日自动导出的 /vol1/_sysbackup/sys/restore.bin + meta.json；
+   找不到时回退旧版 .cache.trim-sysrestore/export。超 30 天未更新（或未找到）如实标 stale=True 并告警。
 """
 import fcntl, hashlib, json, os, shutil, subprocess, sys, time, datetime
 
@@ -35,6 +36,8 @@ SUB = "系统备份"
 SNAP_ROOT = "/vol1/@snapshot/root"
 _LIVE_ROOT = "/"
 _VOL_ROOT = "/vol1"
+SYSBACKUP_DIR = os.path.join(_VOL_ROOT, "_sysbackup", "sys")
+SYSBACKUP_FILES = ("restore.bin", "meta.json")
 
 INCLUDE_LIVE = ["etc"]
 INCLUDE_SNAP = ["@appconf", ".cache.trim-sysrestore"]
@@ -191,25 +194,37 @@ def build_archive(snap):
 
 
 def collect_settings(snap, max_items=5):
-    """系统设置导出包（.bin），去重后只取最新 max_items 个，避免历史导出包无限全量重传。"""
+    """系统设置导出包，去重后只取最新 max_items 个。
+
+    飞牛每天 00:00 由 sysrestore.service 自动导出到 /vol1/_sysbackup/sys：
+    restore.bin 是当前系统设置包，meta.json 是导出元数据。只有这两者都不存在时
+    才回退旧版 .cache.trim-sysrestore/export（其中是过期的手工导出包）。
+    """
     found = {}
-    bases = [os.path.join(snap, ".cache.trim-sysrestore", "export")] if snap else []
-    bases.append(os.path.join(_VOL_ROOT, ".cache.trim-sysrestore", "export"))
-    for base in bases:
-        try:
-            for n in os.listdir(base):
-                if not (n.endswith('.bin') or n.endswith('.tar.gz')):
+
+    def _add(base, names):
+        for n in names:
+            fp = os.path.join(base, n)
+            try:
+                if not os.path.isfile(fp):
                     continue
-                fp = os.path.join(base, n)
-                if not os.path.isfile(fp) or n in found:
-                    continue
-                try:
-                    mt = os.path.getmtime(fp)
-                except OSError:
-                    continue
+                mt = os.path.getmtime(fp)
+            except OSError:
+                continue
+            old = found.get(n)
+            if old is None or mt > old[0]:
                 found[n] = (mt, fp)
-        except Exception:
-            continue
+
+    _add(SYSBACKUP_DIR, SYSBACKUP_FILES)
+    if not found:
+        bases = [os.path.join(snap, ".cache.trim-sysrestore", "export")] if snap else []
+        bases.append(os.path.join(_VOL_ROOT, ".cache.trim-sysrestore", "export"))
+        for base in bases:
+            try:
+                names = [n for n in os.listdir(base) if n.endswith('.bin') or n.endswith('.tar.gz')]
+            except Exception:
+                continue
+            _add(base, names)
     top = sorted(found.items(), key=lambda kv: (-kv[1][0], kv[0]))[:max_items]
     return sorted([(n, fp) for n, (_mt, fp) in top], key=lambda x: x[0])
 
@@ -352,7 +367,7 @@ def _work():
     bad = [a for a in artifacts if not a.get('verified')]
     warnings = []
     if stale:
-        warnings.append('系统设置导出包%s（需在飞牛系统里重新导出一次系统设置备份）' %
+        warnings.append('飞牛系统配置备份（_sysbackup/sys）%s（飞牛每天 00:00 自动导出，请检查系统备份服务）' %
                         ('未找到' if age_days is None else '已 %.1f 天未更新' % age_days))
     data = {'ts': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
             'snapshot': snap, 'target': '/' + '/'.join(base),

@@ -56,13 +56,18 @@ Claude Code / Codex / Cursor / DSH 之类，把仓库链接给它并说：
 | Python 代码 | 10,159 行 / 25 个模块 |
 | 前端 | 1,688 行（单文件，无框架、无构建） |
 | HTTP 接口 | 36 个 |
-| 离线测试 | 102 条 Python 用例 + 23 条 UI 断言（不需要真 115 账号） |
+| 离线测试 | 106 条 Python 用例 + 23 条 UI 断言（不需要真 115 账号） |
 | 人类编写代码 | **0 行** |
 
 里面也如实写了 AI 翻过的车：CD2「上传成功」其实是幻觉、22 字节的空归档、备份把自己备份成 88 GB、大文件必断在 64 MB、用子串判进程导致误杀……以及为什么最后能跑通。
 → **[docs/AI-DEVELOPED.md](docs/AI-DEVELOPED.md)：这个项目是怎么写出来的**
 
 ---
+
+## v1.4.4 更新
+
+- **系统配置备份改读飞牛每日自动导出包**：飞牛 `sysrestore.service` 每天 00:00 自动把当前系统配置导出到 `/vol1/_sysbackup/sys/restore.bin`（并写 `meta.json`）；系统备份现在优先上传这两份，不再误用 2026-09 的旧手工导出包（此前因此误报「116 天未更新」）。旧版 `.cache.trim-sysrestore/export` 只在每日导出缺失时兜底。
+- **提示文案纠正**：飞牛系统设置里没有手动「重新导出」入口，告警改为提示检查飞牛系统备份服务。
 
 ## v1.4.3 更新
 
@@ -144,7 +149,7 @@ cron */15   selfcheck.py    ──► 18 项自检 + 自愈 + 写活动流
 
 不想碰命令行就用这个：安装包自带 Python 3.12 与全部依赖，装完点桌面图标即用。
 
-1. 到 [Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载 `nas2-115-1.4.3.fpk`
+1. 到 [Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载 `nas2-115-1.4.4.fpk`
 2. 飞牛桌面 → **应用中心** → 右上角「**手动安装**」→ 选择这个 .fpk → 安装
 3. 装完桌面出现「**115 自动备份**」图标，点进去用 `admin` 登录
 4. **初始密码**：安装日志里会打印；也可以在 SSH 里看
