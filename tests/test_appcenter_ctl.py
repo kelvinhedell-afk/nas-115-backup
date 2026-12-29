@@ -196,6 +196,8 @@ class CtlCase(unittest.TestCase):
         with open(cb_p, encoding="utf-8") as f:
             cb_body = f.read()
         self.assertIn("nas2-115", cb_body)
+        for cron in ("nas2-115", "nas2-115-inc", "nas2-115-self", "nas2-115-sys"):
+            self.assertIn("/etc/cron.d/" + cron, cb_body, "卸载必须清理自己的全部定时文件：" + cron)
         for bad in ("@appdata", "data/", "/vol1/1000"):
             self.assertNotIn("rm -rf", cb_body)
             self.assertNotIn("rm -rf", init_body)
@@ -207,6 +209,14 @@ class CtlCase(unittest.TestCase):
         self.assertNotIn("systemctl restart", body)
         self.assertNotIn("systemctl start", body)
         self.assertIn("prepare", body)
+
+    def test_upgrade_restores_selfcheck_cron_on_start(self):
+        """应用中心升级会跑旧版 uninstall_callback 删 cron；启动时必须把自检定时补回来。"""
+        with open(os.path.join(PROJECT, "app.py"), encoding="utf-8") as f:
+            body = f.read()
+        self.assertIn("def ensure_self_cron()", body)
+        self.assertIn("ensure_self_cron()", body)
+        self.assertIn("*/15 * * * * root", body)
 
     def test_install_callback_disables_legacy_systemd(self):
         with open(os.path.join(PROJECT, "fnos-app", "cmd", "install_callback"), encoding="utf-8") as f:

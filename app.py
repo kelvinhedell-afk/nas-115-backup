@@ -1059,6 +1059,22 @@ def cron_file_state(path):
     return out
 
 
+def ensure_self_cron():
+    """每 15 分钟自检（应用中心升级会先跑旧版 uninstall_callback 删掉 cron，启动时必须补回）。"""
+    if os.geteuid() != 0:
+        return
+    try:
+        want = "*/15 * * * * root %s %s\n" % (_cron_py(), os.path.join(ROOT, "selfcheck.py"))
+        cur = ""
+        if os.path.exists(SELF_CRON):
+            with open(SELF_CRON, encoding="utf-8") as f:
+                cur = f.read()
+        if cur != want:
+            nasutil.atomic_write_text(SELF_CRON, want, mode=0o644)
+    except Exception:
+        pass
+
+
 def ensure_sys_cron():
     """每周日 04:30 系统配置备份 + 云端回读（在默认 01:00-06:00 上传窗口内）。"""
     if os.geteuid() != 0:
@@ -1770,6 +1786,7 @@ def main():
     import threading
     ensure_cron()
     ensure_inc_cron()
+    ensure_self_cron()
     ensure_sys_cron()
     threading.Thread(target=cookie_watch, daemon=True).start()
     sock = os.environ.get("NAS2115_SOCKET") or ""
