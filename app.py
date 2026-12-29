@@ -235,13 +235,16 @@ def write_cfg(cfg):
     nasutil.atomic_write_text(CONF, "\n".join(lines) + "\n", mode=0o600)
 
 
+PROC_ROOT = "/proc"
+
+
 def _iter_procs():
     """遍历 /proc，产出 (pid, argv)。读不到命令行的进程（权限/已退出）跳过。"""
-    for d in os.listdir("/proc"):
+    for d in os.listdir(PROC_ROOT):
         if not d.isdigit() or d == str(os.getpid()):
             continue
         try:
-            with open("/proc/" + d + "/cmdline", "rb") as f:
+            with open(os.path.join(PROC_ROOT, d, "cmdline"), "rb") as f:
                 argv = [x.decode("utf-8", "replace") for x in f.read().split(b"\0") if x]
         except Exception:
             continue

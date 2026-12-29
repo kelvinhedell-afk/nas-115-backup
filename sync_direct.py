@@ -475,12 +475,15 @@ class Sync:
         self._save_lock = threading.Lock()
         self._hc_path = _spath("local_hashes.json")
         self._hc_lock = threading.Lock()
-        try:
-            with open(self._hc_path, encoding="utf-8") as f:
-                hc = json.load(f)
-            self.hcache = hc if isinstance(hc, dict) else {}
-        except Exception:
-            self.hcache = {}
+        self.hcache = {}
+        for hp in (self._hc_path, _spath("compare_sha_cache.json")):
+            try:
+                with open(hp, encoding="utf-8") as f:
+                    hc = json.load(f)
+                if isinstance(hc, dict):
+                    self.hcache.update(hc)
+            except Exception:
+                pass
         self._hc_dirty = 0
 
     def save(self):
@@ -980,13 +983,17 @@ def main():
             if str(c.get("CMP_AFTER", "1")) == "1" and hermetic and os.path.isfile(cmp_local):
                 try:
                     log("开始同步后自动核对…")
-                    subprocess.run([sys.executable, cmp_local], env=env, timeout=6 * 3600)
+                    subprocess.Popen([sys.executable, cmp_local], env=env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     start_new_session=True, close_fds=True)
                 except Exception as ce:
                     log("自动核对异常: %s" % ce)
             bs_local = os.path.join(ROOT, "backup_system.py")
             if str(c.get("SYSTEM_BACKUP", "1")) == "1" and hermetic and os.path.isfile(bs_local):
                 try:
-                    subprocess.run([sys.executable, bs_local], timeout=3600)
+                    subprocess.Popen([sys.executable, bs_local], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     start_new_session=True, close_fds=True)
                 except Exception as be:
                     log("系统备份异常: %s" % be)
     except Blocked as e:

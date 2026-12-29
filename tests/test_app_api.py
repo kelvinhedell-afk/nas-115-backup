@@ -272,17 +272,26 @@ class ProcDetectCase(unittest.TestCase):
         time.sleep(0.5)
         return p
 
+    def _fake_proc(self, argv):
+        """把 argv 写进临时 proc 根目录，避免依赖宿主机真实进程。"""
+        d = tempfile.mkdtemp(prefix="nas2115-procroot-")
+        self.addCleanup(shutil.rmtree, d, True)
+        pid_dir = os.path.join(d, "424242")
+        os.makedirs(pid_dir)
+        with open(os.path.join(pid_dir, "cmdline"), "wb") as f:
+            f.write(b"\0".join(x.encode() for x in argv) + b"\0")
+        old = webapp.PROC_ROOT
+        webapp.PROC_ROOT = d
+        self.addCleanup(setattr, webapp, "PROC_ROOT", old)
+        return d
+
     def test_command_line_mention_is_not_running(self):
-        self._spawn(["bash", "-c", "grep compare.py /dev/null; sleep 6"])
+        self._fake_proc(["bash", "-c", "grep compare.py /dev/null; sleep 6"])
         self.assertFalse(webapp.comparing(),
                          "命令行里只是出现了 compare.py 字样，不能判成核对在跑")
 
     def test_real_script_is_detected(self):
-        d = tempfile.mkdtemp(prefix="nas2115-proc-")
-        stub = os.path.join(d, "compare.py")
-        with open(stub, "w", encoding="utf-8") as f:
-            f.write("import time\ntime.sleep(6)\n")
-        self._spawn([sys.executable, stub])
+        self._fake_proc([sys.executable, "/opt/nas2-115/compare.py"])
         self.assertTrue(webapp.comparing(), "真跑起来的 compare.py 必须被识别")
 
 

@@ -227,12 +227,17 @@ def _sha_cache_path():
 
 
 def _load_sha_cache():
-    try:
-        with open(_sha_cache_path(), encoding='utf-8') as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
+    out = {}
+    # 复用 sync_direct 的 local_hashes.json，避免首次核对把几百 GB 重复哈希一遍
+    for p in (os.path.join(_state_dir(), 'local_hashes.json'), _sha_cache_path()):
+        try:
+            with open(p, encoding='utf-8') as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                out.update(d)
+        except Exception:
+            pass
+    return out
 
 
 def local_sha1(full, size, cache, used):
@@ -477,7 +482,10 @@ def main():
                         rate_f = checked_now / max(0.001, time.time() - t0)
                         eta = int((total_local_files - checked_now) / rate_f) if rate_f > 0 else 0
                     prg.update(
-                        phase="compare", files_done=checked_now, files_total=total_local_files,
+                        phase="compare", phase_label=PHASE_LABEL["compare"],
+                        src=src, src_i=si + 1, src_n=len(local_scans),
+                        msg="正在比对 %s" % src_bn,
+                        files_done=checked_now, files_total=total_local_files,
                         pct=(min(1.0, float(checked_now) / total_local_files) if total_local_files else 1.0),
                         current=(src_bn + "/" + r),
                         counts={"match": sum(x["counts"]["match"] for x in results[:-1]) + match,
@@ -564,6 +572,8 @@ def main():
     LAST_EXIT = exit_code_for(data)
     try:
         nasutil.atomic_write_json(_sha_cache_path(), sha_used)
+        # 与 sync_direct 共享哈希缓存，下一轮同步/核对都不必重新读盘
+        nasutil.atomic_write_json(os.path.join(_state_dir(), 'local_hashes.json'), sha_used)
     except Exception:
         pass
 
