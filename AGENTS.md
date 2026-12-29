@@ -19,7 +19,7 @@ sudo bash bootstrap.sh --check --json   # 机器可读，给你自己判断
 - 这步只做检查：不写文件、不改服务，可以放心执行。
 
 「--check」会查 12 项：飞牛系统、root 身份、Python ≥3.12、systemd、端口、是否已装、
-三条定时、磁盘余量、备份配置、115 登录态、WebUI 健康、115 域名是否被劫持。
+四条定时、磁盘余量、备份配置、115 登录态、WebUI 健康、115 域名是否被劫持。
 
 ---
 
@@ -31,7 +31,7 @@ sudo bash bootstrap.sh
 
 它按顺序做：复制/定位程序目录 → 找 Python 3.12 → 建 `.venv` 并装依赖 →
 生成 `config.env` / `web.conf`（随机密码）→ 建 systemd 服务并启动 →
-**轮询 `/api/health` 直到真的通** → 写三条 cron（主同步 / 增量镜像 / 每 15 分钟自检）→
+**轮询 `/api/health` 直到真的通** → 写四条 cron（主同步 / 增量镜像 / 每 15 分钟自检 / 系统备份周日 04:30）→
 跑一遍体检，最后打印 **地址 / 账号 / 密码**。
 
 - 幂等：中途失败，原样重跑即可；不会重复建服务、不会覆盖已有密码。
@@ -78,7 +78,7 @@ curl $A "$H/api/alerts?n=20"             # 最近告警（等级、是否已推�
 | # | 检查 | 命令 | 期望 |
 | - | --- | --- | --- |
 | 1 | 服务真的在跑 | `curl -s -o /dev/null -w "%{http_code}" $A $H/api/health` | `200` |
-| 2 | 定时真的写了 | `ls /etc/cron.d/nas2-115*` | 3 个文件，内容包含**本次安装目录** |
+| 2 | 定时真的写了 | `ls /etc/cron.d/nas2-115*` | 4 个文件，内容包含**本次安装目录** |
 | 3 | 首轮同步能跑 | `POST /api/run` 后连续 `GET /api/progress` | `pct` 单调上升，`errors` 不增长 |
 | 4 | 自检全绿 | `POST /api/selfcheck/run`，等 30 秒，`GET /api/selfcheck` | `ok=true`，`fail=0` |
 | 5 | 云端真落地 | `GET /api/state` 的最近一次运行统计，或 115 网页看 `NAS备份/<目录>` | 文件数 > 0 |

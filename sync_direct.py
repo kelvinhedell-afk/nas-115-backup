@@ -309,6 +309,8 @@ class Api:
         self._next = 0.0
         self._plock = threading.Lock()
         self.shas = {}
+        self.multi = {}
+        self.fids = {}
 
     def _pace(self):
         if self.gap <= 0:
@@ -406,6 +408,8 @@ class Api:
     def index(self, cid):
         m = {}
         sh = {}
+        multi = {}
+        fids = {}
         for it in self.items(cid):
             n = it.get("n") or it.get("name")
             if not n:
@@ -420,7 +424,17 @@ class Api:
             sha = str(it.get("sha") or it.get("sha1") or "").upper()
             if sha:
                 sh[n] = sha
+            fid = it.get("fid")
+            try:
+                fid = int(fid) if fid not in (None, "") else None
+            except Exception:
+                fid = None
+            multi.setdefault(n, []).append({"cid": c, "size": sz, "sha": sha, "fid": fid})
+            if fid is not None:
+                fids.setdefault(n, []).append(fid)
         self.shas[int(cid)] = sh
+        self.multi[int(cid)] = multi
+        self.fids[int(cid)] = fids
         return m
 
     def listing(self, cid):
@@ -550,6 +564,141 @@ class Sync:
             self.maps[cid] = self.api.index(cid)
         return self.maps[cid]
 
+    def _remote_files(self, cid, name):
+        """返回远端同名的普通文件条目列表（含 fid/size/sha），目录与无 size 项不计。"""
+        try:
+            lst = (getattr(self.api, "multi", {}) or {}).get(int(cid), {}).get(name) or []
+        except Exception:
+            lst = []
+        out = []
+        for e in lst:
+            try:
+                if int(e.get("size", -1)) >= 0:
+                    out.append(e)
+            except Exception:
+                continue
+        return out
+
+    @staticmethod
+    def _remote_fid(r):
+        if not isinstance(r, dict):
+            return None
+        for src in (r, r.get("data") if isinstance(r.get("data"), dict) else {}):
+            for k in ("file_id", "fid", "fileid"):
+                v = src.get(k)
+                if v not in (None, ""):
+                    try:
+                        return int(v)
+                    except Exception:
+                        return v
+        return None
+
+    def _delete_old_remote(self, cid, name, entries, keep_fid=None):
+        """把同名旧文件移入 115 回收站（只删 entries 里的 fid，绝不碰 keep_fid）。"""
+        fids = []
+        for e in entries or []:
+            f = e.get("fid")
+            if f is None:
+                continue
+            try:
+                f = int(f)
+            except Exception:
+                pass
+            if keep_fid is not None and str(f) == str(keep_fid):
+                continue
+            if f not in fids:
+                fids.append(f)
+        if not fids:
+            return True
+        if not hasattr(self.client, "fs_delete"):
+            return True
+        try:
+            if hasattr(self.api, "_pace"):
+                self.api._pace()
+            r = self.client.fs_delete(fids)
+            if isinstance(r, dict) and not r.get("state", True):
+                raise RuntimeError(str(r.get("msg") or r.get("error") or r)[:120])
+        except Blocked:
+            raise
+        except Exception as e:
+            msg = "清理同名旧文件失败 %s: %s" % (name, str(e)[:120])
+            log(msg)
+            self.stat["errors"] += 1
+            self.stat["error_list"].append(msg[:200])
+            return False
+        try:
+            mm = (getattr(self.api, "multi", {}) or {}).get(int(cid), {}).get(name)
+            if isinstance(mm, list):
+                drop = {str(x) for x in fids}
+                mm[:] = [e for e in mm if str(e.get("fid")) not in drop]
+            ff = (getattr(self.api, "fids", {}) or {}).get(int(cid), {}).get(name)
+            if isinstance(ff, list):
+                drop = {str(x) for x in fids}
+                ff[:] = [x for x in ff if str(x) not in drop]
+        except Exception:
+            pass
+        return True
+
+    def _apply_kept(self, cid, name, keep):
+        try:
+            self.maps[int(cid)][name] = (int(keep.get("cid") or 0), int(keep.get("size", -1)))
+        except Exception:
+            pass
+        try:
+            sh = self.api.shas.setdefault(int(cid), {})
+            sha = (keep.get("sha") or "").upper()
+            if sha:
+                sh[name] = sha
+            else:
+                sh.pop(name, None)
+        except Exception:
+            pass
+        try:
+            self.api.multi.setdefault(int(cid), {})[name] = [keep]
+            if keep.get("fid") is not None:
+                self.api.fids.setdefault(int(cid), {})[name] = [keep.get("fid")]
+        except Exception:
+            pass
+
+    def _reconcile_dups(self, cid, name, size, mtime_ns, full):
+        """远端同名文件多于 1 条时：有匹配本地的保留并删旧件，否则交给上传后清理。"""
+        lst = self._remote_files(cid, name)
+        if len(lst) <= 1:
+            return (lst[0] if lst else None), False, False
+        lsha = None
+        match = None
+        for e in lst:
+            if int(e.get("size", -1)) != size:
+                continue
+            esha = (e.get("sha") or "").lower()
+            if not esha:
+                continue
+            if lsha is None:
+                rec = self.hc_get(full)
+                if rec and rec.get("size") == size and rec.get("mtime_ns") == mtime_ns and rec.get("sha1"):
+                    lsha = rec["sha1"]
+                else:
+                    try:
+                        lsha = sha1_file(full)
+                    except Exception:
+                        lsha = ""
+                    if lsha:
+                        self.hc_put(full, size, mtime_ns, lsha)
+            if lsha and esha == lsha:
+                match = e
+                break
+        if match is None:
+            for e in lst:
+                if int(e.get("size", -1)) == size and not (e.get("sha") or "").strip():
+                    match = e
+                    break
+        if match is None:
+            return None, True, False
+        old = [e for e in lst if e is not match]
+        ok = self._delete_old_remote(cid, name, old, keep_fid=match.get("fid"))
+        self._apply_kept(cid, name, match)
+        return match, True, ok
+
     def dirid(self, parts):
         parts = [str(x) for x in parts if x]
         if not parts:
@@ -614,6 +763,11 @@ class Sync:
 
     def should_skip_upload(self, full, size, mtime_ns, name, cid, ent):
         """True=无需上传（跳过）；False=需要上传。远端有 sha 比 sha，否则用本地哈希缓存。"""
+        dup_match, had_dups, _ok = self._reconcile_dups(cid, name, size, mtime_ns, full)
+        if had_dups:
+            if dup_match is None:
+                return False
+            ent = (int(dup_match.get("cid") or 0), int(dup_match.get("size", -1)))
         if not ent or ent[1] != size:
             return False
         rsha = ""
@@ -886,6 +1040,7 @@ def main():
                             s.gov.wait_online()
                         except Exception:
                             pass
+                        old_remote = s._remote_files(cid, fname)
                         ok = False
                         last_err = ""
                         up_sha = None
@@ -923,6 +1078,43 @@ def main():
                                     up_sha = sha1_file(full)
                                 except Exception:
                                     up_sha = None
+                            new_fid = s._remote_fid(r)
+                            if old_remote:
+                                if new_fid is None:
+                                    # 覆盖已有同名文件：回读目录，找出上传后新出现的 fid（仅此场景调用，频率低）
+                                    try:
+                                        after = s.api.items(cid)
+                                        old_fids = {str(e.get("fid")) for e in old_remote if e.get("fid") is not None}
+                                        cands = []
+                                        for it2 in after:
+                                            n2 = it2.get("n") or it2.get("name")
+                                            if n2 != fname:
+                                                continue
+                                            f2 = it2.get("fid")
+                                            if f2 is not None and str(f2) not in old_fids:
+                                                cands.append(it2)
+                                        if len(cands) == 1:
+                                            new_fid = cands[0].get("fid")
+                                    except Blocked:
+                                        raise
+                                    except Exception as ce:
+                                        log("上传后回读目录失败 %s: %s" % (fname, str(ce)[:100]))
+                                if new_fid is None:
+                                    msg = "上传成功但无法确认新文件 fid，暂不清理旧同名文件: %s" % fname
+                                    log(msg)
+                                    s.stat["errors"] += 1
+                                    s.stat["error_list"].append(msg[:200])
+                                else:
+                                    s._delete_old_remote(cid, fname, old_remote, keep_fid=new_fid)
+                                    try:
+                                        s._apply_kept(cid, fname, {"cid": 0, "size": size, "sha": (up_sha or "").upper(), "fid": new_fid})
+                                    except Exception:
+                                        pass
+                            else:
+                                try:
+                                    s._apply_kept(cid, fname, {"cid": 0, "size": size, "sha": (up_sha or "").upper(), "fid": new_fid})
+                                except Exception:
+                                    pass
                             s.hc_put(full, size, mtime_ns, up_sha)
                             rmap[fname] = (0, size)
                             s.stat["uploaded"] += 1

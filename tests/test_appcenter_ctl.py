@@ -37,7 +37,8 @@ HTTPServer(("127.0.0.1", int(os.environ.get("TRIM_SERVICE_PORT", "8899"))), H).s
 
 def free_port():
     s = socket.socket()
-    s.bind(("127.0.0.1", 0))
+    # 绑 0.0.0.0：被测脚本按 ss 全地址判端口占用，避免选到仅其它网卡占用的端口。
+    s.bind(("0.0.0.0", 0))
     p = s.getsockname()[1]
     s.close()
     return p

@@ -499,8 +499,6 @@ def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False):
             if _resp_risk(res):
                 raise Blocked("完成分片触发 115 风控: %s" % str(res)[:100])
             last_err = str((res or {}).get("msg") or (res or {}).get("error") or res)[:160] if isinstance(res, dict) else str(res)[:160]
-            _clear_resume()
-            rec = {}
             if attempt == tries - 1:
                 return False, "115 完成分片失败：%s" % last_err, -1, local_sha1
         except _AbortUpload:
@@ -513,7 +511,7 @@ def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False):
                 raise Blocked(str(e)[:160])
             last_err = str(e)[:160]
             if attempt == tries - 1:
-                _clear_resume()
+                # 保留续传记录：下次（或下一晚）还能从已上传的分片继续，不必从 0 重传
                 return False, "上传异常：%s" % last_err, -1, local_sha1
         finally:
             if reader is not None:

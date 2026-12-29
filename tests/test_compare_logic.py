@@ -8,6 +8,7 @@
 运行：.venv/bin/python -m unittest tests.test_compare_logic -v
 """
 import json
+import hashlib
 import os
 import shutil
 import sys
@@ -105,6 +106,27 @@ class CompareCase(unittest.TestCase):
         item = self.run_compare()["sources"][0]
         self.assertEqual(item["counts"]["differ"], 1)
         self.assertEqual(item["differ_files"], [{"path": "a.txt", "local": 4, "remote": 9}])
+
+    def test_duplicate_remote_names_match_if_any_copy_matches(self):
+        """115 同名重复文件：只要有一条与本地 size+sha 一致就算一致（sync 会清理旧件）。"""
+        self.write("a.txt", "new")
+        self.far.put_file(self.photo_cid, "a.txt", 9, hashlib.sha1(b"oldoldold").hexdigest())
+        self.far.add_dup(self.photo_cid, "a.txt", 3, hashlib.sha1(b"new").hexdigest())
+        data = self.run_compare()
+        item = data["sources"][0]
+        self.assertEqual(item["counts"]["match"], 1)
+        self.assertEqual(item["counts"]["differ"], 0)
+        self.assertIs(data["ok"], True)
+
+    def test_duplicate_remote_names_none_match_reports_differ(self):
+        self.write("a.txt", "new")
+        self.far.put_file(self.photo_cid, "a.txt", 9, hashlib.sha1(b"oldoldold").hexdigest())
+        self.far.add_dup(self.photo_cid, "a.txt", 4, hashlib.sha1(b"diff").hexdigest())
+        data = self.run_compare()
+        item = data["sources"][0]
+        self.assertEqual(item["counts"]["differ"], 1)
+        self.assertEqual(item["counts"]["match"], 0)
+        self.assertIs(data["ok"], False)
 
     def test_missing_detail_truncated_without_flag(self):
         """已修复：counts.missing 是真实总数，明细截断到 500 并显式 truncated=True。"""

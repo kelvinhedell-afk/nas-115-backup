@@ -150,6 +150,7 @@ class Index:
     def __init__(self, api):
         self.api = api
         self.cache = {}
+        self.multi = {}
         self.locks = {}
         self.glock = threading.Lock()
         self.fetched = 0
@@ -170,6 +171,7 @@ class Index:
                 return self.cache[cid]
             raw = self.api.items(cid)
             m = {}
+            multi = {}
             for it in raw or []:
                 n = it.get("n") or it.get("name")
                 if not n:
@@ -183,7 +185,9 @@ class Index:
                 if not (len(sha) == 40 and all(ch in '0123456789abcdef' for ch in sha)):
                     sha = ''
                 m[n] = (c, sz, sha)
+                multi.setdefault(n, []).append((c, sz, sha))
             self.cache[cid] = m
+            self.multi[cid] = multi
             with self.glock:
                 self.fetched += 1
             return m
@@ -263,6 +267,16 @@ def save_out(data):
     nasutil.atomic_write_json(OUT, data)
 
 
+def _save_sha_caches(sha_used):
+    """把已算出的 SHA1 缓存定期落盘，进程中断也不丢进度（下一轮不用重读几百 GB）。"""
+    try:
+        nasutil.atomic_write_json(_sha_cache_path(), sha_used)
+        # 与 sync_direct 共享哈希缓存，下一轮同步/核对都不必重新读盘
+        nasutil.atomic_write_json(os.path.join(_state_dir(), 'local_hashes.json'), sha_used)
+    except Exception:
+        pass
+
+
 def main():
     global LAST_EXIT
     os.makedirs(_state_dir(), exist_ok=True)
@@ -306,6 +320,7 @@ def main():
     fatal_msg = ""
     sha_cache = _load_sha_cache()
     sha_used = {}
+    last_cache_save = [time.time()]
 
     try:
         api = Api(CK)
@@ -409,6 +424,7 @@ def main():
 
             # 收集远端文件映射（相对于源目录的 rel -> size）；只把 s==-1 当目录
             remote_files = {}
+            remote_all = {}
             try:
                 # 解析该源根目录远端 cid（不存在则 remote_files 为空）
                 pc = root_cid
@@ -440,6 +456,10 @@ def main():
                             queue.append((int(ent[0]), r))
                         elif ent[1] != -1:
                             remote_files[r] = (int(ent[1]), ent[2] if len(ent) > 2 else "")
+                            ents = (idx.multi.get(cid_q) or {}).get(n) or [ent]
+                            files = [(int(e[1]), e[2] if len(e) > 2 else "") for e in ents if int(e[1]) != -1]
+                            if files:
+                                remote_all[r] = files
             except Blocked:
                 raise
             except Exception as e:
@@ -456,12 +476,23 @@ def main():
             match = missing = differ = 0
             done_n = 0
             for r, (lsz, _f) in sorted(lfmap.items()):
-                if r in remote_files:
-                    rsz, rsha = remote_files[r]
-                    same = (rsz == lsz)
-                    if same and rsha:
-                        lsha = local_sha1(_f, lsz, sha_cache, sha_used)
-                        same = bool(lsha) and (lsha == rsha)
+                if r in remote_all:
+                    entries = remote_all[r]
+                    same = False
+                    lsha = None
+                    for rsz0, rsha0 in entries:
+                        if rsz0 != lsz:
+                            continue
+                        if rsha0:
+                            if lsha is None:
+                                lsha = local_sha1(_f, lsz, sha_cache, sha_used)
+                            if lsha and lsha == rsha0:
+                                same = True
+                                break
+                        else:
+                            same = True
+                            break
+                    rsz = next((x[0] for x in entries if x[0] == lsz), entries[0][0])
                     if same:
                         match += 1
                     else:
@@ -493,6 +524,9 @@ def main():
                                 "differ": sum(x["counts"]["differ"] for x in results[:-1]) + differ},
                         eta=eta,
                     )
+                    if time.time() - last_cache_save[0] >= 60:
+                        _save_sha_caches(sha_used)
+                        last_cache_save[0] = time.time()
 
             item["counts"] = {"match": match, "missing": missing, "differ": differ}
             item["failed"] = missing + differ
@@ -570,12 +604,7 @@ def main():
     except Exception as se:
         log("写 compare.json 失败: %s" % se)
     LAST_EXIT = exit_code_for(data)
-    try:
-        nasutil.atomic_write_json(_sha_cache_path(), sha_used)
-        # 与 sync_direct 共享哈希缓存，下一轮同步/核对都不必重新读盘
-        nasutil.atomic_write_json(os.path.join(_state_dir(), 'local_hashes.json'), sha_used)
-    except Exception:
-        pass
+    _save_sha_caches(sha_used)
 
     end_phase = "blocked" if blocked_flag else ("done" if data["done"] else "error")
     prg.finish(end_phase, note, pct=(1.0 if data["done"] else prg.d.get("pct", 0.0)))

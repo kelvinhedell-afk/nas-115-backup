@@ -24,7 +24,9 @@ srv.serve_forever()
 
 def free_port():
     with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
+        # 绑 0.0.0.0：cmd/main 的 port_busy 用 ss 查全部地址，
+        # 若只绑 127.0.0.1 可能选到仅被其它网卡地址占用的端口（如 DSH Web GUI）。
+        s.bind(("0.0.0.0", 0))
         return s.getsockname()[1]
 
 class CmdMainCase(unittest.TestCase):

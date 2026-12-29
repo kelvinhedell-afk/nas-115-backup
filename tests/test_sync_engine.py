@@ -9,6 +9,7 @@
 一旦行为被修好，该用例会失败，提醒把断言改成正确语义。
 """
 import json
+import hashlib
 import os
 import shutil
 import sys
@@ -122,6 +123,34 @@ class EngineCase(unittest.TestCase):
         prog = json.load(open(sd.PROG, encoding="utf-8"))
         self.assertEqual(prog["skipped"], 2)
         self.assertEqual(prog["errors"], 0)
+
+    def test_duplicate_remote_names_cleaned_on_skip(self):
+        """远端同名多条且其中一条与本地一致：跳过上传，只删旧件，不误删匹配件。"""
+        self.write("a.txt", "new")
+        root = self.far.put_dir(0, "NAS备份")
+        photos = self.far.put_dir(root, "Photos")
+        old_fid = self.far.put_file(photos, "a.txt", 9, hashlib.sha1(b"oldoldold").hexdigest())
+        new_fid = self.far.add_dup(photos, "a.txt", 3, hashlib.sha1(b"new").hexdigest())
+        self.run_main()
+        prog = json.load(open(sd.PROG, encoding="utf-8"))
+        self.assertEqual(prog["uploaded"], 0)
+        self.assertEqual(prog["skipped"], 1)
+        self.assertEqual(prog["errors"], 0)
+        self.assertIn(old_fid, self.far.deleted_fids)
+        self.assertNotIn(new_fid, self.far.deleted_fids)
+
+    def test_duplicate_remote_names_cleaned_after_upload(self):
+        """远端同名多条且都不匹配本地：上传新文件后删掉全部旧 fid。"""
+        self.write("a.txt", "new")
+        root = self.far.put_dir(0, "NAS备份")
+        photos = self.far.put_dir(root, "Photos")
+        old_fid = self.far.add_dup(photos, "a.txt", 9, hashlib.sha1(b"oldoldold").hexdigest())
+        self.run_main()
+        prog = json.load(open(sd.PROG, encoding="utf-8"))
+        self.assertEqual(prog["uploaded"], 1)
+        self.assertEqual(prog["errors"], 0)
+        self.assertIn(old_fid, self.far.deleted_fids)
+        self.assertEqual(self.far.listing(["NAS备份", "Photos"]), {"a.txt": 3})
 
     def test_new_file_in_existing_dir_is_uploaded(self):
         self.write("a.txt", "aaa")

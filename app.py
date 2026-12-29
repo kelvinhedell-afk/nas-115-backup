@@ -1191,6 +1191,9 @@ def list_dirs(path):
     base = os.path.realpath(path or "/vol1/1000")
     if any(base == s or base.startswith(s + "/") for s in SKIP_DIRS):
         return [], base, "系统目录不允许浏览"
+    if not (re.match(r"^/vol\d+(/|$)", base) or base == "/mnt" or base.startswith("/mnt/")
+            or base == "/media" or base.startswith("/media/")):
+        return [], base, "只允许浏览存储卷目录（/volN、/mnt、/media）"
     items = []
     try:
         names = sorted(os.listdir(base))

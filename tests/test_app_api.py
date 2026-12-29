@@ -247,13 +247,12 @@ class ApiCase(unittest.TestCase):
         st, j = self.req("GET", "/api/state", headers=self.auth())
         self.assertEqual(st, 200, "一次断连不应影响之后的请求")
 
-    def test_fs_browser_not_confined_to_vol1(self):
-        """KNOWN DEFECT（加固项）：目录浏览只挡了 /proc /sys /dev /run /snap，
-        以 root 运行时 /etc、/root 等都能被列出。"""
+    def test_fs_browser_rejects_system_dirs(self):
+        """目录浏览只允许存储卷（/volN、/mnt、/media），/etc 等系统目录必须拒绝。"""
         st, j = self.req("GET", "/api/fs?p=/etc", headers=self.auth())
         self.assertEqual(st, 200)
-        self.assertTrue(j["ok"])
-        self.assertTrue(j["dirs"])
+        self.assertFalse(j["ok"])
+        self.assertEqual(j["dirs"], [])
 
 
 
