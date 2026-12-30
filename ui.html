@@ -405,9 +405,19 @@ html[data-theme="light"] pre{background:#0f172a;color:#e2e8f0}
       <button class="pri" id="btnImgLocalFull">整体备份到本地</button>
       <button class="pri" id="btnImgLocalInc" style="background:#0891b2">增量备份到本地</button>
     </div>
+    <div class="row" style="gap:8px;margin-bottom:8px;flex-wrap:wrap">
+      <input id="smbHost" placeholder="电脑 IP / 主机名（如 192.168.31.100）" style="flex:1;min-width:170px" spellcheck="false">
+      <input id="smbShare" placeholder="共享名（如 backup）" style="width:150px" spellcheck="false">
+      <input id="smbUser" placeholder="用户名（留空=来宾）" style="width:140px" spellcheck="false" autocomplete="off">
+      <input id="smbPass" type="password" placeholder="密码" style="width:120px" spellcheck="false" autocomplete="new-password">
+      <input id="smbDomain" placeholder="域（可留空）" style="width:100px" spellcheck="false">
+      <button class="sm pri" id="btnSmbConnect">连接电脑共享</button>
+      <button class="sm" id="btnSmbDisconnect">断开</button>
+    </div>
+    <div class="sub" id="smbInfo" style="margin-bottom:8px;line-height:1.7">网页运行在 NAS 上，不能直接读取你电脑的磁盘：请先在电脑上把要备份的文件夹设为共享（Windows：右键文件夹 → 属性 → 共享 → 高级共享；macOS：系统设置 → 通用 → 共享 → 文件共享），再填电脑地址和共享名点「连接电脑共享」，成功后下面就能浏览电脑上的目录。</div>
     <div class="row" style="gap:8px;margin-bottom:8px">
-      <input id="imgLocalDir" placeholder="/vol1/1000/本地快照镜像" style="flex:1" spellcheck="false">
-      <button class="sm" id="btnImgLocalBrowse">浏览本机目录</button>
+      <input id="imgLocalDir" placeholder="连接电脑共享后，点右侧「浏览备份目录」选择" style="flex:1" spellcheck="false">
+      <button class="sm" id="btnImgLocalBrowse">浏览备份目录</button>
       <button class="sm" id="btnImgLocalSave">保存目录</button>
     </div>
     <div class="browser" id="imgLocalBrowser" style="display:none">
@@ -425,7 +435,7 @@ html[data-theme="light"] pre{background:#0f172a;color:#e2e8f0}
     <div class="sub" style="margin-top:10px;line-height:1.7">
       仅支持手动操作，不参与任何定时任务。整体备份=打包一份新的全量基线；增量备份=只打包上次之后新增/修改的文件（并记录删除清单）。
       完成后会自动做本地完整性回读（全量 SHA256 + 头尾 1MB 哈希），并在备份目录写入 <code>snap_chain.json</code>，
-      可在下方「从 115 恢复」把来源改成「用本地已有文件」选择该目录直接恢复。目录必须在 /volN、/mnt、/media 等存储卷内，不要选程序目录或 /vol1/@snapshot。
+      可在下方「从 115 恢复」把来源改成「用本地已有文件」选择该目录直接恢复。本地电脑目录通过 SMB 共享挂载到 NAS 的 /mnt/nas2-115-pc 下；也可填写 /volN、/mnt、/media 内的 NAS 目录，但不要选程序目录或 /vol1/@snapshot。
     </div>
   </div>
 
@@ -722,6 +732,7 @@ function renderState(){
   renderSystem(S.system, S.system_verify);
   renderImage(S.snapshot_image);
   renderLocalImage(S.snapshot_local);
+  renderSmb(S.smb);
   renderCenter(S);
   renderReadback(S);
   renderRestore(S);
@@ -1116,6 +1127,21 @@ function renderImage(si){
   $('imgFiles').innerHTML=files.length?'<div class="dirlist" style="max-height:110px">'+
     files.map(function(f){return '<div class="it"><span class="nm">'+esc(f[0])+'</span><span class="sub">'+esc(String(f[1]).split('/').pop())+'</span></div>'}).join('')+'</div>':'';
 }
+function renderSmb(smb){
+  var el=$('smbInfo'); if(!el) return;
+  smb=smb||{};
+  if(smb.configured){
+    if(!$('smbHost').value && smb.host) $('smbHost').value=smb.host;
+    if(!$('smbShare').value && smb.share) $('smbShare').value=smb.share;
+    if(!$('smbUser').value && smb.user) $('smbUser').value=smb.user;
+    if(!$('smbDomain').value && smb.domain) $('smbDomain').value=smb.domain;
+    el.innerHTML='已连接电脑共享：<b>'+esc(smb.host+'/'+smb.share)+'</b>（挂载点 <code>'+esc(smb.mountpoint||'')+'</code>）'+
+      (smb.mounted?' · 状态：已挂载':' · 状态：未挂载（浏览或备份时会按已保存信息自动重连）')+
+      '<br>电脑上共享文件夹的内容就是挂载点下的目录，备份会写入你选中的文件夹；密码不会回显。';
+  }else{
+    el.textContent='网页运行在 NAS 上，不能直接读取你电脑的磁盘：请先在电脑上把要备份的文件夹设为共享（Windows：右键文件夹 → 属性 → 共享 → 高级共享；macOS：系统设置 → 通用 → 共享 → 文件共享），再填电脑地址和共享名点「连接电脑共享」，成功后下面就能浏览电脑上的目录。';
+  }
+}
 function renderLocalImage(sl){
   var map={packing:['正在打包','var(--warn)'],packed:['打包完成，待回读','var(--warn)'],
            verifying:['回读校验中','var(--brand)'],done:['已完成并校验通过','var(--ok)'],
@@ -1297,7 +1323,7 @@ function loadLocalDir(p){
 }
 function startLocalImage(inc){
   var vol=$('imgLocalVol').value, dir=$('imgLocalDir').value.trim();
-  if(!dir){ toast('请先选择或填写本地备份目录','err'); return; }
+  if(!dir){ toast('请先连接电脑共享并选择备份目录（或直接填写目录）','err'); return; }
   if(!confirm((inc?'增量':'整体')+'备份卷 '+vol+' 到本地目录：\n'+dir+'\n\n仅手动执行，不参与定时任务。继续？')) return;
   var b=inc?$('btnImgLocalInc'):$('btnImgLocalFull'); var old=b.textContent;
   b.disabled=true; b.textContent='启动中…';
@@ -1429,8 +1455,11 @@ $('btnImgStop').onclick=function(){
 };
 $('btnImgLocalBrowse').onclick=function(){
   var box=$('imgLocalBrowser'); var show=box.style.display==='none';
-  box.style.display=show?'block':'none';
-  if(show) loadLocalDir($('imgLocalDir').value.trim()||(S.cfg&&S.cfg.LOCAL_IMAGE_DIR)||'/vol1/1000');
+  if(!show){ box.style.display='none'; return; }
+  var def=$('imgLocalDir').value.trim()||(S.cfg&&S.cfg.LOCAL_IMAGE_DIR)||'';
+  if(!def && S.smb && S.smb.mountpoint) def=S.smb.mountpoint;
+  if(!def){ toast('请先在上方连接电脑共享，或直接在输入框填写备份目录','err'); return; }
+  box.style.display='block'; loadLocalDir(def);
 };
 $('imgLocalUp').onclick=function(){var p=$('imgLocalList').getAttribute('data-parent');if(p)loadLocalDir(p)};
 $('imgLocalPick').onclick=function(){ $('imgLocalDir').value=localDirPath; $('imgLocalBrowser').style.display='none'; toast('已选择目录：'+localDirPath,'ok'); };
@@ -1445,6 +1474,37 @@ $('btnImgLocalSave').onclick=function(){
 };
 $('btnImgLocalFull').onclick=function(){ startLocalImage(false); };
 $('btnImgLocalInc').onclick=function(){ startLocalImage(true); };
+$('btnSmbConnect').onclick=function(){
+  var b=this, old=b.textContent;
+  var host=$('smbHost').value.trim(), share=$('smbShare').value.trim();
+  if(!host||!share){ toast('请填写电脑地址和共享名','err'); return; }
+  b.disabled=true; b.textContent='连接中…';
+  post('api/smb/connect',{host:host,share:share,user:$('smbUser').value.trim(),pass:$('smbPass').value,domain:$('smbDomain').value.trim()}).then(function(j){
+    b.disabled=false; b.textContent=old; toast(j.msg,j.ok?'ok':'err');
+    if(j.ok){
+      $('smbPass').value='';
+      $('imgLocalDir').value=j.mountpoint||''; localDirPath=j.mountpoint||'';
+      $('imgLocalBrowser').style.display='block';
+      if(j.mountpoint) loadLocalDir(j.mountpoint);
+      if(typeof S!=='undefined' && S) S.smb=j.smb||S.smb;
+      renderSmb(j.smb||(typeof S!=='undefined'&&S?S.smb:{}));
+    }
+  }).catch(function(){ b.disabled=false; b.textContent=old; toast('连接请求失败，服务暂时不可用','err'); });
+};
+$('btnSmbDisconnect').onclick=function(){
+  if(!confirm('断开电脑共享？请先确认没有本地镜像备份任务在运行。')) return;
+  var b=this; b.disabled=true;
+  post('api/smb/disconnect',{}).then(function(j){
+    b.disabled=false; toast(j.msg,j.ok?'ok':'err');
+    if(j.ok){
+      $('imgLocalBrowser').style.display='none';
+      var d=$('imgLocalDir').value.trim();
+      if(d.indexOf('/mnt/nas2-115-pc')===0){ $('imgLocalDir').value=''; if(typeof S!=='undefined' && S && S.cfg) S.cfg.LOCAL_IMAGE_DIR=''; }
+      if(typeof S!=='undefined' && S) S.smb=j.smb||{configured:false,mounted:false};
+      renderSmb(j.smb||{});
+    }
+  }).catch(function(){ b.disabled=false; toast('断开请求失败，服务暂时不可用','err'); });
+};
 
 $('btnHealth').onclick=loadHealth;
 loadHealth();

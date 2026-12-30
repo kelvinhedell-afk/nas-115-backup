@@ -102,6 +102,7 @@ curl $A "$H/api/alerts?n=20"             # 最近告警（等级、是否已推�
 | 微信收不到告警 | token 没填 / 等级高于阈值 / 触发去重 | `/api/alerts` 看每条 `why`；`/api/notify/test` 验通道 |
 | 定时任务不执行 | cron 指向旧目录 / 缺失 | `POST /api/selfcheck/run`，C2 会按当前目录重建 |
 | 网页登录不上 | 密码在 `web.conf`（600） | `sudo cat <dir>/initial-password.txt`；改密码走「设置 → 账号与密码」 |
+| 本地镜像里选不到电脑目录 | 网页在 NAS 上运行，不能直接读电脑磁盘 | 先在「恢复 → 本地电脑快照镜像」连接电脑 SMB 共享（填电脑地址/共享名/账号密码），再「浏览备份目录」；共享挂载在 `/mnt/nas2-115-pc/` 下 |
 
 ---
 
@@ -130,11 +131,11 @@ curl $A "$H/api/alerts?n=20"             # 最近告警（等级、是否已推�
 
 ```
 <安装目录或 /var/apps/nas2-115/target/app>
-├── app.py            WebUI 后端（HTTP :8899，33 个接口）
+├── app.py            WebUI 后端（HTTP :8899，42 个接口）
 ├── ui.html           单页前端（无构建、无外部 CDN）
 ├── sync_direct.py    主同步：直接调 115 网页版接口上传
 ├── compare.py        核对本地 vs 云端
-├── snapshot_image.py 卷镜像打包/上传（--incremental 走增量链，--local 备份到本地电脑）
+├── snapshot_image.py 卷镜像打包/上传（--incremental 走增量链，--local 备份到本地电脑 SMB 共享）
 ├── snapshot_incr.py  清单比对与增量打包
 ├── backup_system.py  系统配置备份（周任务 + 云端回读）
 ├── selfcheck.py      18 项自检 + 自愈（cron 每 15 分钟）

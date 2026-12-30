@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """NAS → 115 备份控制台（Python 标准库，无第三方依赖）"""
-import base64, hmac, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, datetime
+import base64, hashlib, hmac, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -30,6 +30,7 @@ LOGS = os.path.join(ROOT, "logs")
 CRON = "/etc/cron.d/nas2-115"
 UI = os.path.join(ROOT, "ui.html")
 SEP = "\x1f"
+SMB_MOUNT_ROOT = "/mnt/nas2-115-pc"
 
 DEFAULTS = dict(TARGET_ROOT="115open:/NAS备份", CD2_URL="http://127.0.0.1:19798/dav",
                 CD2_USER="", CD2_PASS="", DELETE_EXTRA="0", TRANSFERS="2", CHECKERS="4",
@@ -72,6 +73,197 @@ def _validate_local_image_dir(path, create=False):
         except Exception as e:
             return "", "本地备份目录不可写：%s" % str(e)[:100]
     return real, ""
+
+
+def _is_root():
+    return os.geteuid() == 0
+
+
+def _smb_parse(data):
+    """校验电脑共享参数；返回 (host, share, user, pass, domain, err)。"""
+    data = data or {}
+    host = str(data.get("host") or "").strip()
+    share = str(data.get("share") or "").strip()
+    raw = str(data.get("addr") or data.get("path") or "").strip()
+    if raw and (not host or not share):
+        s = raw
+        for pre in ("smb://", "cifs://", "\\\\", "//"):
+            if s.lower().startswith(pre.lower()):
+                s = s[len(pre):]
+                break
+        s = s.strip("/\\")
+        parts = [x for x in re.split(r"[\\/]+", s) if x]
+        if parts and not host:
+            host = parts[0]
+        if len(parts) > 1 and not share:
+            share = parts[1]
+    if not host or len(host) > 253 or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$", host):
+        return "", "", "", "", "", "电脑地址不合法（填 IP 或主机名，例如 192.168.31.100）"
+    if (not share or len(share) > 128 or share in (".", "..")
+            or any(c in share for c in "/\\\x00\r\n")):
+        return "", "", "", "", "", "共享名不合法（例如 backup，不要带斜杠）"
+    user = str(data.get("user") or "").strip()
+    passwd = str(data.get("pass") or "")
+    domain = str(data.get("domain") or "").strip()
+    for label, v in (("用户名", user), ("密码", passwd), ("域名", domain)):
+        if any(c in v for c in "\x00\r\n"):
+            return "", "", "", "", "", label + "包含非法字符"
+    return host, share, user, passwd, domain, ""
+
+
+def _smb_mountpoint(host, share):
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", "%s_%s" % (host, share)).strip("_")[:60] or "share"
+    digest = hashlib.sha1(("%s/%s" % (host, share)).encode("utf-8")).hexdigest()[:8]
+    return os.path.join(SMB_MOUNT_ROOT, "%s_%s" % (safe, digest))
+
+
+def _smb_mounts():
+    out = {}
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3:
+                    out[parts[1].replace("\\040", " ")] = (parts[0], parts[2])
+    except Exception:
+        pass
+    return out
+
+
+def _smb_mounted(mp):
+    if not mp:
+        return False
+    info = _smb_mounts().get(os.path.realpath(mp))
+    return bool(info and info[1] in ("cifs", "smb3"))
+
+
+def _smb_mount_bin():
+    return shutil.which("mount.cifs") or ("/sbin/mount.cifs" if os.path.exists("/sbin/mount.cifs") else "")
+
+
+def _smb_mount(host, share, user="", passwd="", domain=""):
+    """把电脑上的 SMB 共享挂载到 NAS，返回 (mountpoint, err)。仅 root 可挂载。"""
+    if not _is_root():
+        return "", "连接电脑共享需要 root 权限（请确认应用以 root 运行）"
+    mp = _smb_mountpoint(host, share)
+    try:
+        os.makedirs(SMB_MOUNT_ROOT, exist_ok=True)
+        os.makedirs(mp, exist_ok=True)
+    except Exception as e:
+        return "", "创建挂载点失败：%s" % str(e)[:120]
+    if _smb_mounted(mp):
+        return mp, ""
+    bin_ = _smb_mount_bin()
+    if not bin_:
+        return "", "系统缺少 mount.cifs（无法挂载电脑共享）"
+    cred = None
+    try:
+        opts = ["vers=3.0", "iocharset=utf8", "file_mode=0644", "dir_mode=0755",
+                "noserverino", "uid=0", "gid=0"]
+        if user:
+            os.makedirs(os.path.dirname(_sp("smb.json")) or ".", exist_ok=True)
+            fd, cred = tempfile.mkstemp(prefix=".nas2115-smb-", dir=os.path.dirname(_sp("smb.json")) or ".")
+            os.chmod(cred, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("username=%s\n" % user)
+                f.write("password=%s\n" % passwd)
+                if domain:
+                    f.write("domain=%s\n" % domain)
+            opts.append("credentials=%s" % cred)
+        else:
+            opts.append("guest")
+        cmd = [bin_, "//%s/%s" % (host, share), mp, "-o", ",".join(opts)]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            lines = [x for x in (r.stderr or r.stdout or "").strip().splitlines() if x.strip()]
+            detail = lines[-1] if lines else ("mount.cifs 退出码 %s" % r.returncode)
+            return "", ("连接电脑共享失败：%s（请检查电脑是否开机、共享是否开启、账号密码/来宾权限）" % detail[:180])
+    except subprocess.TimeoutExpired:
+        return "", "连接电脑共享超时（检查电脑 IP、网络与防火墙 445 端口）"
+    except Exception as e:
+        return "", "连接电脑共享失败：%s" % str(e)[:160]
+    finally:
+        if cred:
+            try:
+                os.remove(cred)
+            except Exception:
+                pass
+    if not _smb_mounted(mp):
+        return "", "挂载命令返回成功但未检测到共享挂载，请检查系统 cifs 模块"
+    cfgd = {"host": host, "share": share, "user": user, "pass": passwd,
+            "domain": domain, "mountpoint": mp, "ts": time.time()}
+    try:
+        p = _sp("smb.json")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = p + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfgd, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
+        os.chmod(p, 0o600)
+    except Exception:
+        pass
+    return mp, ""
+
+
+def _smb_ensure_for_dir(real):
+    """目录位于电脑共享挂载点下时，若挂载已丢失则按保存的连接信息自动重挂。"""
+    real = os.path.realpath(str(real or ""))
+    if not (real == SMB_MOUNT_ROOT or real.startswith(SMB_MOUNT_ROOT + "/")):
+        return True, ""
+    d = read_json(_sp("smb.json"), None) or {}
+    mp = os.path.realpath(str(d.get("mountpoint") or "")) if d.get("mountpoint") else ""
+    if not mp:
+        return False, "该目录位于电脑共享挂载点，但尚未连接电脑共享，请先点「连接电脑共享」"
+    if not (real == mp or real.startswith(mp.rstrip("/") + "/")):
+        return False, "当前电脑共享配置与所选目录不匹配，请重新连接电脑共享"
+    if _smb_mounted(mp):
+        return True, ""
+    _mp, err = _smb_mount(str(d.get("host") or ""), str(d.get("share") or ""),
+                          str(d.get("user") or ""), str(d.get("pass") or ""),
+                          str(d.get("domain") or ""))
+    return (True, "") if not err else (False, err)
+
+
+def _smb_public():
+    d = read_json(_sp("smb.json"), None) or {}
+    if not d:
+        return {"configured": False, "mounted": False}
+    mp = str(d.get("mountpoint") or "")
+    return {"configured": True, "host": d.get("host"), "share": d.get("share"),
+            "user": d.get("user"), "domain": d.get("domain"),
+            "mountpoint": mp, "mounted": bool(mp and _smb_mounted(mp))}
+
+
+def _smb_in_use(mp):
+    mp = os.path.realpath(mp)
+    for pid, argv in nasutil.procs_by_script("snapshot_image.py"):
+        if "--local" not in argv:
+            continue
+        for a in argv:
+            if isinstance(a, str) and a.startswith("/"):
+                ra = os.path.realpath(a)
+                if ra == mp or ra.startswith(mp.rstrip("/") + "/"):
+                    return pid
+    return None
+
+
+def _smb_umount(mp):
+    mp = os.path.realpath(mp)
+    if not _smb_mounted(mp):
+        return True, "电脑共享未挂载"
+    pid = _smb_in_use(mp)
+    if pid:
+        return False, "本地镜像任务（PID %s）正在使用该共享，先停止或等待完成再断开" % pid
+    um = shutil.which("umount") or "/bin/umount"
+    try:
+        r = subprocess.run([um, mp], capture_output=True, text=True, timeout=20)
+        if r.returncode != 0:
+            detail = (r.stderr or r.stdout or "").strip()[:160]
+            return False, "断开失败：%s" % (detail or ("umount 退出码 %s" % r.returncode))
+    except Exception as e:
+        return False, "断开失败：%s" % str(e)[:120]
+    return True, "已断开电脑共享"
 
 
 def _sp(name):
@@ -1391,6 +1583,7 @@ class Handler(BaseHTTPRequestHandler):
                                         "verify_image": read_json(_sp("verify_image.json"), None),
                                         "snapshot_image": read_json(_sp("snapshot_image.json"), None),
                                         "snapshot_local": read_json(_sp("snapshot_local.json"), None),
+                                        "smb": _smb_public(),
                                         "restore": read_json(_sp("restore.json"), None),
                                         "restore_progress": read_json(_sp("restore_progress.json"), None),
                                         "restore_running": restore_running(),
@@ -1411,6 +1604,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True, "name": name, "text": tail(os.path.join(LOGS, name))})
             if u.path == "/api/fs":
                 p = (q.get("p") or ["/vol1/1000"])[0]
+                pr = os.path.realpath(p)
+                if pr == SMB_MOUNT_ROOT or pr.startswith(SMB_MOUNT_ROOT + "/"):
+                    ok_s, msg_s = _smb_ensure_for_dir(pr)
+                    if not ok_s:
+                        return self._send(200, {"ok": False, "path": pr, "parent": os.path.dirname(pr),
+                                                "dirs": [], "msg": msg_s})
                 dirs, parent, err = list_dirs(p)
                 return self._send(200, {"ok": not err, "path": os.path.realpath(p), "parent": parent,
                                         "dirs": dirs, "msg": err})
@@ -1622,11 +1821,43 @@ class Handler(BaseHTTPRequestHandler):
                 if from115:
                     label = "从 115 下载 + " + label
                 return self._send(200, {"ok": True, "msg": "已启动：" + label})
+            if pth == "/api/smb/connect":
+                host, share, user, passwd, domain, err = _smb_parse(data)
+                if err:
+                    return self._send(400, {"ok": False, "msg": err})
+                if not passwd:
+                    old = read_json(_sp("smb.json"), None) or {}
+                    if (old.get("host") == host and old.get("share") == share
+                            and str(old.get("user") or "") == user):
+                        passwd = str(old.get("pass") or "")
+                mp, err = _smb_mount(host, share, user, passwd, domain)
+                if err:
+                    return self._send(200, {"ok": False, "msg": err})
+                return self._send(200, {"ok": True, "mountpoint": mp, "smb": _smb_public(),
+                                        "msg": "已连接电脑共享：\\\\%s\\%s（备份目录选它下面的文件夹）" % (host, share)})
+            if pth == "/api/smb/disconnect":
+                d = read_json(_sp("smb.json"), None) or {}
+                mp = str(d.get("mountpoint") or "")
+                if not mp:
+                    return self._send(200, {"ok": True, "msg": "尚未连接电脑共享", "smb": _smb_public()})
+                ok, msg = _smb_umount(mp)
+                if not ok:
+                    return self._send(200, {"ok": False, "msg": msg, "smb": _smb_public()})
+                try:
+                    os.remove(_sp("smb.json"))
+                except Exception:
+                    pass
+                return self._send(200, {"ok": True, "msg": msg, "smb": _smb_public()})
             if pth == "/api/snapshot_local":
                 vol = str(data.get("vol") or "root").strip()
                 if vol not in ("root", "1000", "1001", "1002"):
                     return self._send(400, {"ok": False, "msg": "卷名不合法"})
                 raw_dir = str(data.get("dir") or "").strip() or str(read_cfg().get("LOCAL_IMAGE_DIR") or "").strip()
+                raw_real = os.path.realpath(raw_dir) if raw_dir else ""
+                if raw_real == SMB_MOUNT_ROOT or raw_real.startswith(SMB_MOUNT_ROOT + "/"):
+                    ok_s, msg_s = _smb_ensure_for_dir(raw_real)
+                    if not ok_s:
+                        return self._send(400, {"ok": False, "msg": msg_s})
                 real, err = _validate_local_image_dir(raw_dir, create=True)
                 if err:
                     return self._send(400, {"ok": False, "msg": err})
