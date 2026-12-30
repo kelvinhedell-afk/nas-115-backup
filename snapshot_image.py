@@ -51,6 +51,13 @@ SUB = "系统快照"
 BUSY = os.path.join(STATE_DIR, "upload_busy")
 LOCK_FILE = os.path.join(STATE_DIR, ".snapshot_image.lock")
 
+# 本地电脑备份（仅手动操作，不接 cron）的独立状态/链/清单历史，不碰云端 snap_chain.json
+LOCAL_STATE = os.path.join(STATE_DIR, "snapshot_local.json")
+LOCAL_CHAIN = os.path.join(STATE_DIR, "snap_chain_local.json")
+LOCAL_HIST = os.path.join(STATE_DIR, "snap_manifests_local")
+LOCAL_ROOTS = tuple(x.strip() for x in os.environ.get("NAS2115_LOCAL_ROOTS", "/mnt,/media").split(",") if x.strip())
+LOCAL_HEAD_TAIL = 1 << 20
+
 _API_CACHE = {}
 _STOP_NAME = "stop_snapshot_image"
 _CHUNK = 1 << 20
@@ -110,6 +117,300 @@ def _patch_state(**kw):
     st.update(kw)
     save(st)
     return st
+
+
+def _load_json_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _load_local_state():
+    return _load_json_file(LOCAL_STATE)
+
+
+def _save_local_state(st):
+    try:
+        st["updated_epoch"] = time.time()
+        nasutil.atomic_write_json(LOCAL_STATE, st)
+    except Exception as e:
+        _log("写本地备份状态失败：%s" % e, "warn")
+
+
+def _patch_local_state(**kw):
+    st = _load_local_state()
+    st.update(kw)
+    _save_local_state(st)
+    return st
+
+
+def _load_local_chain():
+    return _load_json_file(LOCAL_CHAIN)
+
+
+def _save_local_chain(chain):
+    nasutil.atomic_write_json(LOCAL_CHAIN, chain)
+
+
+def _local_hist_path(vol):
+    return os.path.join(LOCAL_HIST, vol + ".manifest.jsonl.zst")
+
+
+def _local_prev_manifest(vol):
+    p = _local_hist_path(vol)
+    return p if os.path.isfile(p) else ""
+
+
+def _local_save_manifest_copy(vol, man):
+    os.makedirs(LOCAL_HIST, exist_ok=True)
+    dst = _local_hist_path(vol)
+    tmp = dst + ".part.%d" % os.getpid()
+    try:
+        shutil.copyfile(man, tmp)
+        os.replace(tmp, dst)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _in_root(real, root):
+    r = os.path.realpath(root)
+    return real == r or real.startswith(r.rstrip("/") + "/")
+
+
+def _local_allowed(real):
+    if re.match(r"^/vol[0-9]+(/|$)", real):
+        return True
+    for root in LOCAL_ROOTS:
+        if _in_root(real, root):
+            return True
+    return False
+
+
+def _local_forbidden(real):
+    roots = [ROOT_DIR, STATE_DIR, SNAP, WORK, "/vol1/@appcenter", "/vol1/@appdata",
+             "/vol1/@appshare", "/vol1/@apphome", "/vol1/@appmeta", "/vol1/@snapshot",
+             "/vol1/@restore-test"]
+    for p in roots:
+        if p and _in_root(real, p):
+            return True
+    if real.startswith("/vol1/@restore-") or real == "/vol1/@restore":
+        return True
+    return False
+
+
+def _validate_local_dir(path, create=False):
+    p = str(path or "").strip()
+    if not p:
+        raise ValueError("未选择本地备份目录")
+    if "\x00" in p:
+        raise ValueError("本地备份目录包含非法字符")
+    if not os.path.isabs(p):
+        raise ValueError("本地备份目录必须是绝对路径")
+    real = os.path.realpath(p)
+    if real == "/" or not _local_allowed(real):
+        raise ValueError("本地备份目录只能位于 /volN、/mnt 或 /media 下（不能是根目录）：%s" % real)
+    if _local_forbidden(real):
+        raise ValueError("本地备份目录不能选在程序/状态/快照等系统内部目录：%s" % real)
+    if create:
+        try:
+            os.makedirs(real, exist_ok=True)
+            fd, tp = tempfile.mkstemp(prefix=".nas2115-local-", dir=real)
+            os.close(fd)
+            os.unlink(tp)
+        except Exception as e:
+            raise ValueError("本地备份目录不可写：%s（%s）" % (real, e))
+    return real
+
+
+def _local_dir_warning(real):
+    if real == "/vol1" or real.startswith("/vol1/"):
+        return "该目录位于系统卷 /vol1 下，下次飞牛快照可能把备份自身再次打包（建议选 /vol2 或外部挂载盘）"
+    return ""
+
+
+def _resolve_local_dir(explicit=""):
+    p = explicit or os.environ.get("LOCAL_IMAGE_DIR") or cfg().get("LOCAL_IMAGE_DIR") or ""
+    return _validate_local_dir(p, create=True)
+
+
+def _unique_stamp(local_dir, vol):
+    while True:
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        base = "snap-%s-%s" % (vol, stamp)
+        if not any(os.path.exists(os.path.join(local_dir, base + suf)) for suf in
+                   (".tar.zst", ".inc.tar.zst", ".manifest.jsonl.zst", ".delta.json.zst")):
+            return stamp
+        time.sleep(1)
+
+
+def _digest_file(path, progress_cb=None, base_done=0, total=0):
+    size = os.path.getsize(path)
+    h = hashlib.sha256()
+    first = bytearray()
+    done = 0
+    last = 0.0
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(4 << 20)
+            if not b:
+                break
+            if len(first) < LOCAL_HEAD_TAIL:
+                first.extend(b[:LOCAL_HEAD_TAIL - len(first)])
+            h.update(b)
+            done += len(b)
+            if progress_cb:
+                now = time.time()
+                if now - last >= 2.0:
+                    last = now
+                    progress_cb(base_done + done, total)
+    with open(path, "rb") as f:
+        if size > LOCAL_HEAD_TAIL:
+            f.seek(size - LOCAL_HEAD_TAIL)
+        tail = f.read(LOCAL_HEAD_TAIL)
+    return {"size": size, "sha256": h.hexdigest(),
+            "head_sha256": hashlib.sha256(bytes(first)).hexdigest(),
+            "tail_sha256": hashlib.sha256(tail).hexdigest()}
+
+
+def _verify_local_artifacts(paths, on_progress=None):
+    """本地产物回读：全文件 SHA256 + 头尾 1MB 哈希；清单/删除清单做 zstd 完整性与可解析检查。"""
+    res = {"ok": False, "ts": _fmt_ts(), "files": {}, "err": "", "seconds": 0.0}
+    t0 = time.time()
+    try:
+        for p in paths:
+            if not os.path.isfile(p):
+                raise RuntimeError("产物不存在：%s" % p)
+            if os.path.getsize(p) <= 0:
+                raise RuntimeError("产物为空：%s" % p)
+        total = sum(os.path.getsize(p) for p in paths)
+        done = 0
+        for p in paths:
+            def cb(d, t, base=done):
+                if on_progress:
+                    on_progress(base + d, t)
+            d = _digest_file(p, cb, done, total)
+            res["files"][os.path.basename(p)] = d
+            done += d["size"]
+        for p in paths:
+            if p.endswith(".manifest.jsonl.zst"):
+                r = subprocess.run(["zstd", "-t", "-q", "--", p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+                if r.returncode != 0:
+                    raise RuntimeError("清单压缩包损坏：%s" % (r.stderr.decode("utf-8", "replace")[-200:] or os.path.basename(p)))
+                gen = inc._iter_manifest_lines(p)
+                first = next(gen, None)
+                try:
+                    gen.close()
+                except Exception:
+                    pass
+                if first is None:
+                    raise RuntimeError("清单为空：%s" % os.path.basename(p))
+            elif p.endswith(".delta.json.zst"):
+                r = subprocess.run(["zstd", "-t", "-q", "--", p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+                if r.returncode != 0:
+                    raise RuntimeError("删除清单压缩包损坏：%s" % (r.stderr.decode("utf-8", "replace")[-200:] or os.path.basename(p)))
+                r2 = subprocess.run(["zstd", "-dc", "--", p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+                if r2.returncode != 0:
+                    raise RuntimeError("删除清单解压失败：%s" % (r2.stderr.decode("utf-8", "replace")[-200:] or os.path.basename(p)))
+                json.loads(r2.stdout.decode("utf-8"))
+        res["ok"] = True
+    except Exception as e:
+        res["err"] = str(e)[:240]
+    res["seconds"] = round(time.time() - t0, 1)
+    return res
+
+
+def _quick_check_local_file(path, meta):
+    if not os.path.isfile(path):
+        raise RuntimeError("本地基线/清单文件缺失：%s" % path)
+    if not isinstance(meta, dict) or not meta.get("size"):
+        return
+    size = os.path.getsize(path)
+    if int(meta["size"]) != size:
+        raise RuntimeError("本地基线/清单文件大小与链记录不符：%s（%d != %d）" % (os.path.basename(path), size, int(meta["size"])))
+    with open(path, "rb") as f:
+        head = f.read(LOCAL_HEAD_TAIL)
+        if size > LOCAL_HEAD_TAIL:
+            f.seek(size - LOCAL_HEAD_TAIL)
+        else:
+            f.seek(0)
+        tail = f.read(LOCAL_HEAD_TAIL)
+    if meta.get("head_sha256") and hashlib.sha256(head).hexdigest() != meta["head_sha256"]:
+        raise RuntimeError("本地基线/清单文件头部校验失败：%s" % os.path.basename(path))
+    if meta.get("tail_sha256") and hashlib.sha256(tail).hexdigest() != meta["tail_sha256"]:
+        raise RuntimeError("本地基线/清单文件尾部校验失败：%s" % os.path.basename(path))
+
+
+def _write_local_chain_file(local_dir, chain, vol=None):
+    p = os.path.join(local_dir, "snap_chain.json")
+    merged = {}
+    try:
+        with open(p, encoding="utf-8") as f:
+            old = json.load(f)
+        if isinstance(old, dict):
+            merged.update(old)
+    except Exception:
+        pass
+    for k, v in chain.items():
+        if k.startswith("_") or not isinstance(v, dict):
+            continue
+        if v.get("dir") == local_dir or (vol and k == vol):
+            merged[k] = v
+    nasutil.atomic_write_json(p, merged)
+
+
+def _local_cloud_link(vol, man_path):
+    """本地备份完成后核对云端最新清单（联动云端完整性回读），失败只记录不阻断本地备份。"""
+    out = {"checked": _fmt_ts(), "linked": False, "same_manifest": False, "detail": ""}
+    try:
+        local_sha1 = sha1_file(man_path).upper()
+    except Exception as e:
+        out["detail"] = "计算本地清单 SHA1 失败：%s" % str(e)[:120]
+        return out
+    out["local_sha1"] = local_sha1
+    if not os.path.isfile(CK):
+        out["detail"] = "未登录 115，跳过云端清单联动"
+        return out
+    try:
+        chain = inc.load_chain()
+        cur = chain.get(vol) or {}
+        target_name = cur.get("last_manifest") or cur.get("base_manifest") or ""
+        api, _client = _get_api_client()
+        pid = _remote_pid(api, vol, create=False)
+        if not pid:
+            out["detail"] = "云端尚无该卷快照目录，跳过清单联动"
+            return out
+        items = api.items(pid)
+        cands = [it for it in items if (it.get("n") or it.get("name")) == target_name and it.get("s") is not None]
+        if not cands:
+            cands = sorted([it for it in items if (it.get("n") or "").endswith(".manifest.jsonl.zst") and it.get("s") is not None],
+                           key=lambda it: it.get("n") or "")
+        if not cands:
+            out["detail"] = "云端尚无清单文件，跳过清单联动"
+            return out
+        target = cands[0] if target_name else cands[-1]
+        rsha = str(target.get("sha") or target.get("sha1") or "").upper()
+        out["linked"] = True
+        out["cloud_manifest"] = target.get("n") or target.get("name")
+        out["cloud_sha1"] = rsha
+        out["same_manifest"] = bool(rsha and rsha == local_sha1)
+        out["detail"] = ("本地清单与云端最新清单 SHA1 一致" if out["same_manifest"]
+                         else "本地清单与云端最新清单不同（云端尚未包含本次快照变化，或云端尚无基线）")
+    except Blocked as e:
+        try:
+            set_blocked(int(os.environ.get("COOLDOWN_MIN", "120") or 120))
+        except Exception:
+            pass
+        out["detail"] = "115 风控，跳过云端清单联动：%s" % str(e)[:100]
+    except Exception as e:
+        out["detail"] = "云端清单联动失败：%s" % str(e)[:120]
+    return out
 
 
 def sha256_file(p):
@@ -985,6 +1286,202 @@ def run_incremental(a, c, gov):
         return 1
 
 
+def run_local_full(a, vol, local_dir):
+    """整体备份到本地电脑目录（仅手动）：打包 → 全文件 SHA256 回读 → 写本地链/snap_chain.json → 云端清单联动。"""
+    os.makedirs(WORK, exist_ok=True)
+    snap_name, src = _latest_snap_dir(vol)
+    stamp = _unique_stamp(local_dir, vol)
+    base_name = "snap-%s-%s.tar.zst" % (vol, stamp)
+    man_name = "snap-%s-%s.manifest.jsonl.zst" % (vol, stamp)
+    out = os.path.join(local_dir, base_name)
+    man = os.path.join(local_dir, man_name)
+    now_s = time.time()
+    warn = _local_dir_warning(local_dir)
+    _patch_local_state(stage="packing", vol=vol, incremental=False, snapshot=snap_name,
+                       dir=local_dir, archive=base_name, file=base_name, manifest=man_name,
+                       verified=False, err=None, msg="正在打包整体备份（%s）" % snap_name,
+                       started=now_s, started_text=_fmt_ts(now_s), pid=os.getpid(),
+                       pct=0, size=0, entries=0, changed=0, deleted=0, verify=None, cloud=None,
+                       warning=warn)
+    try:
+        size, entries = _pack_full(src, out, man)
+        _patch_local_state(stage="packed", size=size, entries=entries, manifest_at=time.time(),
+                           manifest_finished=_fmt_ts(), msg="整体备份打包完成，正在回读校验")
+        total_bytes = size + os.path.getsize(man)
+
+        def cb(done, total):
+            pct = int(done * 100 / total) if total else 0
+            _patch_local_state(stage="verifying", pct=pct, verify_done=done, verify_total=total,
+                               msg="正在回读校验整体备份（%d%%）" % pct)
+        _patch_local_state(stage="verifying", pct=0, verify_done=0, verify_total=total_bytes)
+        verify = _verify_local_artifacts([out, man], on_progress=cb)
+        if not verify["ok"]:
+            _patch_local_state(stage="verify_failed", verified=False, err=verify["err"],
+                               msg="回读校验失败：%s" % verify["err"], verify=verify,
+                               finished=_fmt_ts(), finished_epoch=time.time())
+            _act("本地镜像校验失败", "%s：%s" % (base_name, verify["err"]), "warn")
+            return 5
+        cloud = _local_cloud_link(vol, man)
+        chain = _load_local_chain()
+        old = chain.get(vol) or {}
+        if old.get("base"):
+            bak = chain.setdefault("_old_chains_" + vol, [])
+            if isinstance(bak, list):
+                bak.append({"base": old.get("base"), "increments": len(old.get("increments") or []),
+                            "dir": old.get("dir"), "archived_at": _fmt_ts()})
+            chain["_old_chains_" + vol] = bak[-5:]
+        chain[vol] = {"base": base_name, "base_manifest": man_name, "dir": local_dir,
+                      "increments": [], "updated": _fmt_ts(), "last_manifest": man_name,
+                      "files": dict(verify["files"]), "entries": entries, "size": size}
+        _save_local_chain(chain)
+        _local_save_manifest_copy(vol, man)
+        _write_local_chain_file(local_dir, chain, vol)
+        done_ts = _fmt_ts()
+        _patch_local_state(stage="done", verified=True, err=None, pct=100,
+                           size=size, entries=entries, finished=done_ts, finished_epoch=time.time(),
+                           verify=verify, cloud=cloud, msg="整体备份到本地完成并回读校验通过")
+        _act("本地镜像整体备份完成", "%s：%.2f GB，清单 %d 条，已回读校验" % (
+            vol, size / 1073741824.0, entries), "info", notify=False)
+        return 0
+    except Exception as e:
+        import traceback
+        _log("本地整体备份异常：%s\n%s" % (e, traceback.format_exc()[-1200:]), "error")
+        _patch_local_state(stage="error", verified=False, err=str(e)[:240], msg=str(e)[:240],
+                           finished=_fmt_ts(), finished_epoch=time.time())
+        _act("本地镜像整体备份异常", str(e)[:140], "error")
+        return 1
+
+
+def run_local_incremental(a, vol, local_dir):
+    """增量备份到本地电脑目录（仅手动）：基于本地上一份清单比对，只写增量三件套。"""
+    os.makedirs(WORK, exist_ok=True)
+    chain = _load_local_chain()
+    cur = chain.get(vol) or {}
+    prev = _local_prev_manifest(vol)
+    base_path = os.path.join(local_dir, cur.get("base") or "")
+    if not prev or not os.path.isfile(prev) or not cur.get("base") or not os.path.isfile(base_path):
+        _log("本地备份尚无有效基线/上轮清单，本次自动转为整体备份")
+        _patch_local_state(msg="本地尚无可用基线/上轮清单，已自动转为整体备份")
+        _act("本地镜像自动转为整体备份", "卷 %s 本地无可用基线/上轮清单" % vol, "info", notify=False)
+        return run_local_full(a, vol, local_dir)
+    # 先用头尾哈希快速确认本地基线与清单未被改动/损坏，避免在坏基线上继续叠增量
+    try:
+        files_meta = cur.get("files") or {}
+        _quick_check_local_file(base_path, files_meta.get(cur.get("base")))
+        bm = cur.get("base_manifest") or ""
+        if bm:
+            _quick_check_local_file(os.path.join(local_dir, bm), files_meta.get(bm))
+    except Exception as e:
+        _log("本地基线快速校验失败：%s" % e, "error")
+        _patch_local_state(stage="error", verified=False, err=str(e)[:240], msg="本地基线校验失败，请重新做整体备份：%s" % str(e)[:160],
+                           finished=_fmt_ts(), finished_epoch=time.time())
+        _act("本地镜像基线校验失败", str(e)[:140], "warn")
+        return 5
+    snap_name, src = _latest_snap_dir(vol)
+    stamp = _unique_stamp(local_dir, vol)
+    inc_base = "snap-%s-%s" % (vol, stamp)
+    inc_name = inc_base + ".inc.tar.zst"
+    delta_name = inc_base + ".delta.json.zst"
+    man_name = inc_base + ".manifest.jsonl.zst"
+    out = os.path.join(local_dir, inc_name)
+    dpath = os.path.join(local_dir, delta_name)
+    man = os.path.join(local_dir, man_name)
+    now_s = time.time()
+    warn = _local_dir_warning(local_dir)
+    _patch_local_state(stage="packing", vol=vol, incremental=True, snapshot=snap_name,
+                       dir=local_dir, archive=inc_name, file=inc_name, manifest=man_name, delta=delta_name,
+                       verified=False, err=None, msg="正在生成当前清单", waiting_for=None,
+                       started=now_s, started_text=_fmt_ts(now_s), pid=os.getpid(),
+                       pct=0, changed=0, deleted=0, verify=None, cloud=None, warning=warn)
+    try:
+        _check_free_space(local_dir, 2 * 1024 ** 3)
+        _check_free_space(WORK, 4 * 1024 ** 3)
+        t0 = time.time()
+        entries = manifest.build(man, [(src, "")], skip_fn=inc.is_skipped)
+        _patch_local_state(manifest_at=time.time(), manifest_finished=_fmt_ts(), entries=entries,
+                           msg="清单已生成，正在比对差异")
+        _log("本地当前清单 %d 条（%.1f 分钟），开始磁盘流式比对" % (entries, (time.time() - t0) / 60.0))
+        changed, deleted = inc.diff_manifest_files(prev, man, work_dir=os.path.realpath(WORK))
+        _log("本地差异比对完成：变更/新增 %d 个，删除 %d 个（用时 %.1f 秒）" % (len(changed), len(deleted), time.time() - t0))
+        _patch_local_state(changed=len(changed), deleted=len(deleted), deleted_total=len(deleted))
+        if not changed and not deleted:
+            try:
+                os.remove(man)
+            except OSError:
+                pass
+            cur["updated"] = _fmt_ts()
+            chain[vol] = cur
+            _save_local_chain(chain)
+            _write_local_chain_file(local_dir, chain, vol)
+            _patch_local_state(stage="done", incremental=True, verified=True, err=None, pct=100,
+                               size=0, changed=0, deleted=0, finished=_fmt_ts(), finished_epoch=time.time(),
+                               msg="快照无变化，未生成增量包")
+            _act("本地镜像增量", "卷 %s 快照无变化，未生成增量包" % vol, "info", notify=False)
+            return 0
+        t1 = time.time()
+        _patch_local_state(msg="正在打包增量（%d 个文件）" % len(changed))
+        isize, secs, warn_msg = inc.pack_incremental(src, changed, out)
+        if warn_msg:
+            _log("本地增量打包提示（部分文件在打包期间变动）：%s" % warn_msg[-200:], "warn")
+        _log("本地增量包完成：%.2f GB（用时 %.0f 秒）" % (isize / 1073741824.0, time.time() - t1))
+        delta_obj = {
+            "vol": vol, "ts": _fmt_ts(), "base": cur.get("base"),
+            "changed_count": len(changed), "deleted_count": len(deleted),
+            "deleted_total": len(deleted), "deleted_paths": deleted,
+            "changed_paths": changed, "inc_version": 2,
+        }
+        raw_tmp = dpath + ".raw.%d" % os.getpid()
+        with open(raw_tmp, "w", encoding="utf-8") as f:
+            json.dump(delta_obj, f, ensure_ascii=False)
+        try:
+            subprocess.run(["zstd", "-q", "-f", "-o", dpath, raw_tmp], check=True, timeout=600)
+        finally:
+            if os.path.exists(raw_tmp):
+                os.remove(raw_tmp)
+        _patch_local_state(stage="packed", size=isize, manifest_at=time.time(), msg="增量打包完成，正在回读校验")
+        total_bytes = isize + os.path.getsize(man) + os.path.getsize(dpath)
+
+        def cb(done, total):
+            pct = int(done * 100 / total) if total else 0
+            _patch_local_state(stage="verifying", pct=pct, verify_done=done, verify_total=total,
+                               msg="正在回读校验增量（%d%%）" % pct)
+        _patch_local_state(stage="verifying", pct=0, verify_done=0, verify_total=total_bytes)
+        verify = _verify_local_artifacts([out, man, dpath], on_progress=cb)
+        if not verify["ok"]:
+            _patch_local_state(stage="verify_failed", verified=False, err=verify["err"],
+                               msg="回读校验失败：%s" % verify["err"], verify=verify,
+                               finished=_fmt_ts(), finished_epoch=time.time())
+            _act("本地增量校验失败", "%s：%s" % (inc_name, verify["err"]), "warn")
+            return 5
+        cloud = _local_cloud_link(vol, man)
+        rec = {"name": inc_name, "manifest": man_name, "delta": delta_name, "ts": _fmt_ts(),
+               "changed": len(changed), "deleted": len(deleted), "size": int(isize),
+               "verified": True, "files": dict(verify["files"])}
+        incs = [r for r in (cur.get("increments") or []) if isinstance(r, dict) and r.get("name") != inc_name]
+        incs.append(rec)
+        cur["increments"] = incs
+        cur["last_manifest"] = man_name
+        cur["updated"] = rec["ts"]
+        cur["dir"] = local_dir
+        chain[vol] = cur
+        _save_local_chain(chain)
+        _local_save_manifest_copy(vol, man)
+        _write_local_chain_file(local_dir, chain, vol)
+        _patch_local_state(stage="done", uploading=False, verified=True, err=None, pct=100,
+                           finished=rec["ts"], finished_epoch=time.time(), verify=verify, cloud=cloud,
+                           msg="增量 %d 改 / %d 删已保存到本地并回读校验通过" % (len(changed), len(deleted)))
+        _act("本地镜像增量完成", "卷 %s：变更 %d、删除 %d，增量包 %.1f MB（已回读校验）" % (
+            vol, len(changed), len(deleted), isize / 1048576.0), "info", notify=False)
+        return 0
+    except Exception as e:
+        import traceback
+        _log("本地增量备份异常：%s\n%s" % (e, traceback.format_exc()[-1200:]), "error")
+        _patch_local_state(stage="error", verified=False, err=str(e)[:240], msg=str(e)[:240],
+                           finished=_fmt_ts(), finished_epoch=time.time())
+        _act("本地镜像增量异常", str(e)[:140], "error")
+        return 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--vol", default="root")
@@ -993,6 +1490,8 @@ def main(argv=None):
     ap.add_argument("--upload-only", action="store_true")
     ap.add_argument("--incremental", action="store_true")
     ap.add_argument("--manual", action="store_true", help="手动模式：忽略时间窗/配额，仅保留限速")
+    ap.add_argument("--local", action="store_true", help="备份到本地电脑目录（仅手动操作，不接定时）")
+    ap.add_argument("--local-dir", default="", help="本地电脑备份目录（绝对路径，位于 /volN、/mnt 或 /media 下）")
     a = ap.parse_args(argv)
     if not re.match(r"^[A-Za-z0-9_-]+$", a.vol or ""):
         print("非法卷名：%s" % a.vol, file=sys.stderr)
@@ -1007,6 +1506,26 @@ def main(argv=None):
         return 4
 
     try:
+        if a.local:
+            if not a.manual:
+                print("本地电脑备份仅允许手动操作（需要 --manual），不参与定时任务", file=sys.stderr)
+                _patch_local_state(stage="error", vol=a.vol, err="本地电脑备份仅允许手动操作",
+                                   msg="本地电脑备份仅允许手动操作（需要 --manual）",
+                                   finished=_fmt_ts(), finished_epoch=time.time())
+                return 10
+            if a.upload_only or a.manifest_only:
+                print("--local 不支持 --upload-only / --manifest-only", file=sys.stderr)
+                return 10
+            try:
+                local_dir = _resolve_local_dir(a.local_dir)
+            except Exception as e:
+                _patch_local_state(stage="error", vol=a.vol, err=str(e)[:240], msg=str(e)[:240],
+                                   finished=_fmt_ts(), finished_epoch=time.time())
+                _log("本地备份目录不可用：%s" % e, "error")
+                return 10
+            if a.incremental:
+                return run_local_incremental(a, a.vol, local_dir)
+            return run_local_full(a, a.vol, local_dir)
         if blocked_left() > 0:
             _patch_state(stage="blocked", uploading=False, verified=False,
                          err="115 风控冷却中（剩余 %d 秒）" % blocked_left(), msg="115 风控冷却中")

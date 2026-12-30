@@ -134,7 +134,7 @@ curl $A "$H/api/alerts?n=20"             # 最近告警（等级、是否已推�
 ├── ui.html           单页前端（无构建、无外部 CDN）
 ├── sync_direct.py    主同步：直接调 115 网页版接口上传
 ├── compare.py        核对本地 vs 云端
-├── snapshot_image.py 卷镜像打包/上传（--incremental 走增量链）
+├── snapshot_image.py 卷镜像打包/上传（--incremental 走增量链，--local 备份到本地电脑）
 ├── snapshot_incr.py  清单比对与增量打包
 ├── backup_system.py  系统配置备份（周任务 + 云端回读）
 ├── selfcheck.py      18 项自检 + 自愈（cron 每 15 分钟）

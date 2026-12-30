@@ -391,6 +391,44 @@ html[data-theme="light"] pre{background:#0f172a;color:#e2e8f0}
   </div>
 
   <div class="card c12">
+    <h2>快照镜像（备份到本地电脑 · 仅手动）</h2>
+    <div class="row" style="margin-bottom:8px">
+      <span class="big" id="imgLocalStage" style="font-size:18px">-</span>
+      <span class="sp"></span>
+      <select id="imgLocalVol" style="width:120px">
+        <option value="root">root（系统）</option>
+        <option value="1000">1000（主卷）</option>
+        <option value="1001">1001</option>
+        <option value="1002">1002</option>
+      </select>
+      <button class="pri" id="btnImgLocalFull">整体备份到本地</button>
+      <button class="pri" id="btnImgLocalInc" style="background:#0891b2">增量备份到本地</button>
+    </div>
+    <div class="row" style="gap:8px;margin-bottom:8px">
+      <input id="imgLocalDir" placeholder="/vol1/1000/本地快照镜像" style="flex:1" spellcheck="false">
+      <button class="sm" id="btnImgLocalBrowse">浏览本机目录</button>
+      <button class="sm" id="btnImgLocalSave">保存目录</button>
+    </div>
+    <div class="browser" id="imgLocalBrowser" style="display:none">
+      <div class="row" style="margin-bottom:8px">
+        <button class="sm" id="imgLocalUp">↑ 上级</button>
+        <span class="chip"><b id="imgLocalPath">/</b></span>
+        <span class="sp"></span>
+        <button class="sm" id="imgLocalPick">选定当前目录</button>
+      </div>
+      <div class="dirlist" id="imgLocalList"></div>
+    </div>
+    <div class="bar" id="imgLocalBarWrap" style="display:none"><div id="imgLocalBar"></div></div>
+    <div id="imgLocalInfo" class="sub" style="margin-top:8px">还没有本地镜像记录</div>
+    <div id="imgLocalFiles" style="margin-top:10px"></div>
+    <div class="sub" style="margin-top:10px;line-height:1.7">
+      仅支持手动操作，不参与任何定时任务。整体备份=打包一份新的全量基线；增量备份=只打包上次之后新增/修改的文件（并记录删除清单）。
+      完成后会自动做本地完整性回读（全量 SHA256 + 头尾 1MB 哈希），并在备份目录写入 <code>snap_chain.json</code>，
+      可在下方「从 115 恢复」把来源改成「用本地已有文件」选择该目录直接恢复。目录必须在 /volN、/mnt、/media 等存储卷内，不要选程序目录或 /vol1/@snapshot。
+    </div>
+  </div>
+
+  <div class="card c12">
     <h2>云端完整性回读（每周日自动）</h2>
     <div class="row" style="margin-bottom:8px">
       <button class="sm" id="btnRbNow">立即回读</button>
@@ -666,6 +704,7 @@ function renderState(){
     $('upReboot').value=c.REBOOT_WINDOW||'';
     $('upUplink').value=c.UPLINK_MBPS||150;
     $('wu').value=(S.web&&S.web.user)||'admin';
+    if($('imgLocalDir')) $('imgLocalDir').value=c.LOCAL_IMAGE_DIR||'';
     fillPush(c);
     filled=true;
   }
@@ -681,6 +720,7 @@ function renderState(){
   renderProgress(S.progress||{});
   renderSystem(S.system, S.system_verify);
   renderImage(S.snapshot_image);
+  renderLocalImage(S.snapshot_local);
   renderCenter(S);
   renderReadback(S);
   renderRestore(S);
@@ -702,6 +742,10 @@ function renderState(){
   }
   var imgBusy=!!(S.snapshot_running && S.snapshot_running.length);
   [['btnImgStart','打包并上传'],['btnImgInc','增量备份'],['btnImgResume','续传上次']].forEach(function(x){
+    var el=$(x[0]); if(!el) return;
+    el.disabled=imgBusy; el.textContent=imgBusy?'镜像任务运行中…':x[1];
+  });
+  [['btnImgLocalFull','整体备份到本地'],['btnImgLocalInc','增量备份到本地']].forEach(function(x){
     var el=$(x[0]); if(!el) return;
     el.disabled=imgBusy; el.textContent=imgBusy?'镜像任务运行中…':x[1];
   });
@@ -804,13 +848,20 @@ function renderReadback(S){
     rows.push('<div class="it"><span class="nm" style="color:'+c+'">'+mark+' '+esc(name)+'</span>'+
               '<span class="sub">'+(ts? esc(ts)+' '+esc(extra||'') : '未执行')+'</span></div>');
   }
-  row('快照镜像头尾回读', vi.ts, vi.ok, vi.ok?'（头尾一致）':(vi.err||'（不一致）'));
+  var vc=vi.cloud||vi;
+  row('快照镜像云端头尾回读', vc.ts, vc.ok, vc.ok?'（云端头尾一致）':(vc.err||'（不一致）'));
+  var vl=vi.local||null;
+  if(vl && vl.configured){
+    row('本地镜像备份回读', vl.ts||vi.ts, vl.ok, vl.ok?('（'+vl.files_ok+'/'+vl.files_checked+' 个文件通过）'):(vl.err||vl.detail||'（有文件不一致）'));
+  }else{
+    row('本地镜像备份回读', null, null, '');
+  }
   row('系统配置归档回读', vs.ts, vs.ok, vs.ok?'':'（有未通过项）');
   var dage=null;
   if(dr.ts){ dage=(Date.now()-new Date(dr.ts.replace(/-/g,'/')).getTime())/86400000; }
   row('恢复演练', dr.ts, dr.ok, dage!==null?('（'+Math.round(dage)+' 天前'+(dage>30?'，该做了':'')+'）'):'');
   $('rbList').innerHTML=rows.join('');
-  $('rbMeta').textContent = vi.ts ? ('最近回读：'+vi.ts) : '还没做过回读（每周日自动跑）';
+  $('rbMeta').textContent = vi.ts ? ('最近回读：'+vi.ts+(vl&&vl.configured&&!vl.ok?'（本地备份回读未通过）':'')) : '还没做过回读（每周日自动跑）';
   $('rbMeta').style.color = (vi.ts && !vi.ok) ? 'var(--err)' : 'var(--muted)';
 }
 function cronWhen(c){
@@ -1059,6 +1110,54 @@ function renderImage(si){
   $('imgFiles').innerHTML=files.length?'<div class="dirlist" style="max-height:110px">'+
     files.map(function(f){return '<div class="it"><span class="nm">'+esc(f[0])+'</span><span class="sub">'+esc(String(f[1]).split('/').pop())+'</span></div>'}).join('')+'</div>':'';
 }
+function renderLocalImage(sl){
+  var map={packing:['正在打包','var(--warn)'],packed:['打包完成，待回读','var(--warn)'],
+           verifying:['回读校验中','var(--brand)'],done:['已完成并校验通过','var(--ok)'],
+           verify_failed:['回读校验未通过','var(--err)'],error:['失败','var(--err)']};
+  if(!sl || !sl.stage){
+    $('imgLocalStage').textContent='无记录'; $('imgLocalStage').style.color='var(--muted)';
+    $('imgLocalInfo').textContent='还没有本地镜像记录'; $('imgLocalFiles').innerHTML='';
+    $('imgLocalBarWrap').style.display='none'; return;
+  }
+  var m=map[sl.stage]||[sl.stage,'var(--muted)'];
+  $('imgLocalStage').textContent=m[0]; $('imgLocalStage').style.color=m[1];
+  var lines=[];
+  lines.push('卷：'+(sl.vol||'root')+'　方式：'+(sl.incremental?'增量':'整体'));
+  if(sl.dir) lines.push('备份目录：'+sl.dir);
+  if(sl.snapshot) lines.push('来源快照：'+sl.snapshot);
+  if(sl.size!=null) lines.push('打包大小：'+(sl.size/1073741824).toFixed(2)+' GB'+(sl.entries!=null?('　清单 '+sl.entries+' 条'):''));
+  if(sl.incremental && sl.changed!=null) lines.push('本次变化：'+sl.changed+' 个'+(sl.deleted?('，删除 '+sl.deleted+' 个'):''));
+  if(sl.started_text) lines.push('开始时间：'+sl.started_text);
+  if(sl.finished) lines.push('完成时间：'+sl.finished+(sl.verified?'（已校验）':'（未通过校验）'));
+  if(sl.warning) lines.push('提示：'+sl.warning);
+  if(sl.stage==='verifying') lines.push('回读进度：'+(sl.pct||0)+'%（已校验 '+fmtBytes(sl.verify_done||0)+' / '+fmtBytes(sl.verify_total||0)+'）');
+  if(sl.verify && sl.verify.ok){
+    var vf=sl.verify.files||{};
+    var names=Object.keys(vf);
+    lines.push('完整性回读：全部通过（'+names.length+' 个文件，SHA256 全文 + 头尾哈希'+(sl.verify.seconds?('，用时 '+sl.verify.seconds+' 秒'):'')+'）');
+  }
+  if(sl.verify && sl.verify.ok===false && sl.verify.err) lines.push('完整性回读失败：'+sl.verify.err);
+  if(sl.cloud){
+    var cl=sl.cloud;
+    var st=cl.linked?(cl.same_manifest?'云端清单 SHA1 一致':'云端清单与本地不同'):'未比对';
+    lines.push('云端联动：'+st+(cl.detail?(' · '+cl.detail):''));
+  }
+  if(sl.stage==='error' && sl.err) lines.push('错误：'+(typeof sl.err==='string'?sl.err.slice(0,200):''));
+  if(sl.stage==='verify_failed' && sl.err) lines.push('错误：'+String(sl.err).slice(0,200));
+  $('imgLocalInfo').innerHTML=lines.map(function(x){return '<div>'+esc(x)+'</div>'}).join('');
+  var pct=sl.pct||((sl.stage==='done'||sl.stage==='verify_failed')?100:0);
+  var showBar=(sl.stage==='packing'||sl.stage==='packed'||sl.stage==='verifying'||sl.stage==='done'||sl.stage==='verify_failed');
+  $('imgLocalBarWrap').style.display=showBar?'block':'none';
+  $('imgLocalBar').style.width=Math.max(0,Math.min(100,pct))+'%';
+  $('imgLocalBar').style.background=sl.stage==='done'?'var(--ok)':(sl.stage==='verify_failed'?'var(--err)':'');
+  var vfiles=(sl.verify&&sl.verify.files)?sl.verify.files:{};
+  var fnames=Object.keys(vfiles);
+  $('imgLocalFiles').innerHTML=fnames.length?('<div class="dirlist" style="max-height:160px">'+fnames.map(function(n){
+    var d=vfiles[n]||{};
+    return '<div class="it"><span class="nm">'+esc(n)+'</span><span class="sub">'+fmtBytes(d.size||0)+' · sha256 '+esc(String(d.sha256||'').slice(0,16))+'…</span></div>';
+  }).join('')+'</div>'):'';
+}
+
 function renderDetail(p){
   var cur=p.current;
   if(cur){
@@ -1172,6 +1271,37 @@ function loadDst(p){
   });
 }
 
+var localDirPath='/vol1/1000';
+function loadLocalDir(p){
+  fetch(apiUrl('api/fs?p='+encodeURIComponent(p))).then(function(r){return r.json()}).then(function(j){
+    localDirPath=j.path||p; $('imgLocalPath').textContent=localDirPath;
+    var list=$('imgLocalList'); list.innerHTML='';
+    if(!j.ok){ list.textContent='读取失败：'+(j.msg||''); }
+    (j.dirs||[]).forEach(function(d){
+      var it=document.createElement('div'); it.className='it';
+      var nm=document.createElement('span'); nm.className='nm'; nm.textContent=d.name;
+      nm.onclick=function(){ loadLocalDir(d.path) };
+      var pick=document.createElement('button'); pick.className='sm'; pick.textContent='选定';
+      pick.onclick=function(){ $('imgLocalDir').value=d.path; $('imgLocalBrowser').style.display='none'; toast('已选择目录，点“保存目录”或直接开始备份','ok') };
+      it.appendChild(nm); it.appendChild(pick); list.appendChild(it);
+    });
+    if(!j.dirs || !j.dirs.length){ if(j.ok){ var em=document.createElement('div'); em.className='sub'; em.textContent='这个目录下没有子目录，可直接点“选定当前目录”'; list.appendChild(em); } }
+    list.setAttribute('data-parent', j.parent||'');
+  }).catch(function(){ $('imgLocalList').textContent='读取目录失败'; });
+}
+function startLocalImage(inc){
+  var vol=$('imgLocalVol').value, dir=$('imgLocalDir').value.trim();
+  if(!dir){ toast('请先选择或填写本地备份目录','err'); return; }
+  if(!confirm((inc?'增量':'整体')+'备份卷 '+vol+' 到本地目录：\n'+dir+'\n\n仅手动执行，不参与定时任务。继续？')) return;
+  var b=inc?$('btnImgLocalInc'):$('btnImgLocalFull'); var old=b.textContent;
+  b.disabled=true; b.textContent='启动中…';
+  post('api/snapshot_local',{vol:vol,dir:dir,incremental:!!inc}).then(function(j){
+    toast(j.msg, j.ok?'ok':'err');
+    if(j.ok){ if(j.dir) $('imgLocalDir').value=j.dir; setTimeout(refresh,1500); pollSnapshotDone(); }
+    else { b.disabled=false; b.textContent=old; }
+  }).catch(function(){ b.disabled=false; b.textContent=old; });
+}
+
 $('btnRun').onclick=function(){
   var b=this;
   if(S.running){
@@ -1282,6 +1412,25 @@ $('btnImgResume').onclick=function(){
     else { b.disabled=false; b.textContent='续传上次'; }
   }).catch(function(){b.disabled=false;b.textContent='续传上次'});
 };
+$('btnImgLocalBrowse').onclick=function(){
+  var box=$('imgLocalBrowser'); var show=box.style.display==='none';
+  box.style.display=show?'block':'none';
+  if(show) loadLocalDir($('imgLocalDir').value.trim()||(S.cfg&&S.cfg.LOCAL_IMAGE_DIR)||'/vol1/1000');
+};
+$('imgLocalUp').onclick=function(){var p=$('imgLocalList').getAttribute('data-parent');if(p)loadLocalDir(p)};
+$('imgLocalPick').onclick=function(){ $('imgLocalDir').value=localDirPath; $('imgLocalBrowser').style.display='none'; toast('已选择目录：'+localDirPath,'ok'); };
+$('btnImgLocalSave').onclick=function(){
+  var dir=$('imgLocalDir').value.trim();
+  if(!dir){ toast('请先选择或填写本地备份目录','err'); return; }
+  var b=this; b.disabled=true;
+  post('api/snapshot_local',{dir:dir,save_only:true}).then(function(j){
+    b.disabled=false; toast(j.msg, j.ok?'ok':'err');
+    if(j.ok && j.dir){ $('imgLocalDir').value=j.dir; if(S.cfg) S.cfg.LOCAL_IMAGE_DIR=j.dir; }
+  }).catch(function(){ b.disabled=false; toast('保存失败，服务暂时不可用','err'); });
+};
+$('btnImgLocalFull').onclick=function(){ startLocalImage(false); };
+$('btnImgLocalInc').onclick=function(){ startLocalImage(true); };
+
 $('btnHealth').onclick=loadHealth;
 loadHealth();
 setInterval(loadHealth, 60000);
@@ -1626,13 +1775,22 @@ $('cmpAuto').onchange=function(){
 };
 $('btnRbNow').onclick=function(){
   var b=this; b.disabled=true; b.textContent='回读中…';
-  var oldTs=(S.system_verify&&S.system_verify.ts)||'';
-  post('api/verify_system',{}).then(function(j){
-    toast(j.msg, j.ok?'ok':'err');
-    if(!j.ok){ b.disabled=false; b.textContent='立即回读'; return; }
-    pollUntil(function(k){ var ts=(k.system_verify&&k.system_verify.ts)||''; return !(k.verify_running||[]).length && ts && ts!==oldTs; }, function(){
-      b.disabled=false; b.textContent='立即回读'; refresh();
-    }, 1800000);
+  var oldSys=(S.system_verify&&S.system_verify.ts)||'';
+  var oldImg=(S.verify_image&&S.verify_image.ts)||'';
+  var vol=($('imgLocalVol')&&$('imgLocalVol').value)||'root';
+  var p1=post('api/verify_system',{});
+  var p2=post('api/verify_image',{vol:vol});
+  Promise.all([p1,p2]).then(function(rs){
+    rs.forEach(function(j){ toast(j.msg, j.ok?'ok':'err'); });
+    var didSys=!!(rs[0]&&rs[0].ok), didImg=!!(rs[1]&&rs[1].ok);
+    if(!didSys && !didImg){ b.disabled=false; b.textContent='立即回读'; return; }
+    pollUntil(function(k){
+      var tsS=(k.system_verify&&k.system_verify.ts)||'';
+      var tsI=(k.verify_image&&k.verify_image.ts)||'';
+      var okS=!didSys || (tsS && tsS!==oldSys);
+      var okI=!didImg || (tsI && tsI!==oldImg);
+      return !(k.verify_running||[]).length && okS && okI;
+    }, function(){ b.disabled=false; b.textContent='立即回读'; refresh(); }, 1800000);
   }).catch(function(){ b.disabled=false; b.textContent='立即回读'; });
 };
 $('btnRepair').onclick=function(){

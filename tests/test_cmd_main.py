@@ -1,8 +1,10 @@
 """cmd/main、install_callback、upgrade_callback 的隔离沙箱测试（绝不触碰生产 /var/apps/nas2-115 或 8899 端口）。"""
 import json, os, shutil, socket, subprocess, tempfile, time, unittest
 
-REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-CMD_SRC = os.path.join(REPO, "release", "fnos-app", "cmd")
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+CMD_SRC = os.path.join(ROOT, "fnos-app", "cmd")
+if not os.path.isdir(CMD_SRC):
+    CMD_SRC = os.path.join(ROOT, "release", "fnos-app", "cmd")
 
 MINI_APP = r"""import http.server, json, os, sys
 webc = os.path.join(os.environ.get("NAS2115_DATA", ""), "web.conf")

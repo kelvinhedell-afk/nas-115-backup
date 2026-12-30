@@ -254,6 +254,62 @@ class ApiCase(unittest.TestCase):
         self.assertFalse(j["ok"])
         self.assertEqual(j["dirs"], [])
 
+    # ---------- 本地快照镜像 ----------
+    def test_local_image_dir_validation(self):
+        """本地备份目录必须绝对、在存储卷内，且不能是系统/程序/状态/快照目录。"""
+        v = webapp._validate_local_image_dir
+        for bad in ("", "relative/path", "/etc", "/vol1/@snapshot",
+                    "/vol1/@appdata/nas2-115", os.path.join(webapp.ROOT, "x")):
+            real, err = v(bad)
+            self.assertTrue(err, "应拒绝：%s" % bad)
+        real, err = v("/vol1/1000")
+        self.assertEqual(err, "")
+        self.assertEqual(real, os.path.realpath("/vol1/1000"))
+
+    def test_snapshot_local_rejects_bad_dir_and_saves_valid_dir(self):
+        st, j = self.req("POST", "/api/snapshot_local", {"dir": "/etc"}, headers=self.auth())
+        self.assertEqual(st, 400)
+        self.assertFalse(j["ok"])
+        real = os.path.join(self.tmp, "local-backup")
+        orig = webapp._validate_local_image_dir
+        webapp._validate_local_image_dir = lambda p, create=False: (real, "")
+        try:
+            st, j = self.req("POST", "/api/snapshot_local",
+                             {"dir": real, "save_only": True}, headers=self.auth())
+        finally:
+            webapp._validate_local_image_dir = orig
+        self.assertEqual(st, 200)
+        self.assertTrue(j["ok"], j)
+        self.assertEqual(j["dir"], real)
+        st, state = self.req("GET", "/api/state", headers=self.auth())
+        self.assertEqual(state["cfg"]["LOCAL_IMAGE_DIR"], real)
+
+    def test_launch_checked_conflict_names_block_launch(self):
+        """镜像/恢复/回读互斥：冲突脚本在跑时必须直接拒绝，不能再起一个。"""
+        orig = webapp.procs_running
+        webapp.procs_running = lambda *names: [4242] if "verify_image.py" in names else []
+        try:
+            ok, msg = webapp._launch_checked([sys.executable, "-c", "pass"], "x.out",
+                                             "snapshot_image.py", "本地镜像备份",
+                                             conflict_names=["restore.py", "verify_image.py"])
+        finally:
+            webapp.procs_running = orig
+        self.assertFalse(ok)
+        self.assertIn("4242", msg)
+
+    def test_verify_image_endpoint_rejects_bad_vol_and_conflicts(self):
+        st, j = self.req("POST", "/api/verify_image", {"vol": "bad"}, headers=self.auth())
+        self.assertEqual(st, 400)
+        orig = webapp.procs_running
+        webapp.procs_running = lambda *names: [777] if "snapshot_image.py" in names else []
+        try:
+            st, j = self.req("POST", "/api/verify_image", {"vol": "root"}, headers=self.auth())
+        finally:
+            webapp.procs_running = orig
+        self.assertEqual(st, 200)
+        self.assertFalse(j["ok"])
+        self.assertIn("777", j["msg"])
+
 
 
 class ProcDetectCase(unittest.TestCase):

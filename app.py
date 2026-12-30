@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """NAS → 115 备份控制台（Python 标准库，无第三方依赖）"""
-import base64, hmac, json, os, re, shutil, signal, socket, subprocess, sys, time, datetime
+import base64, hmac, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -37,7 +37,41 @@ DEFAULTS = dict(TARGET_ROOT="115open:/NAS备份", CD2_URL="http://127.0.0.1:1979
                 COMPARE_AFTER="1", UPLOAD_WINDOW="01:00-06:00", UPLOAD_RATE="3M",
                 DUTY_ON="45", DUTY_OFF="15", DAILY_MAX_GB="40", REBOOT_WINDOW="", UPLINK_MBPS="150",
                 PUSHPLUS_TOKEN="", PUSH_LEVEL="warn", PUSH_DAILY_MAX="30",
-                PUSH_DEDUPE_MIN="30", PUSH_ENABLED="1")
+                PUSH_DEDUPE_MIN="30", PUSH_ENABLED="1", LOCAL_IMAGE_DIR="")
+
+
+def _validate_local_image_dir(path, create=False):
+    """本地电脑备份目录校验：绝对路径、位于存储卷内、不落在程序/系统目录，create 时验证可写。"""
+    p = str(path or "").strip()
+    if not p:
+        return "", "本地备份目录不能为空"
+    if "\x00" in p:
+        return "", "本地备份目录包含非法字符"
+    if not os.path.isabs(p):
+        return "", "本地备份目录必须是绝对路径"
+    real = os.path.realpath(p)
+    if real == "/":
+        return "", "不能使用根目录 /"
+    allowed = (real == "/mnt" or real.startswith("/mnt/") or real == "/media" or real.startswith("/media/")
+               or bool(re.match(r"^/vol\d+(/|$)", real)))
+    if not allowed:
+        return "", "本地备份目录只允许在存储卷内（/volN、/mnt、/media）"
+    if re.match(r"^/vol1/@(appcenter|appdata|appshare|apphome|appmeta|snapshot|restore-)", real):
+        return "", "不能使用飞牛应用/系统目录作为本地备份目录"
+    for f in (os.path.realpath(ROOT), os.path.realpath(_sp("")), "/vol1/@snapshot"):
+        if real == f or real.startswith(f.rstrip("/") + "/"):
+            return "", "不能使用程序目录、状态目录或系统快照目录作为本地备份目录"
+    if create:
+        try:
+            os.makedirs(real, exist_ok=True)
+            if not os.path.isdir(real):
+                return "", "本地备份路径不是目录"
+            fd, tp = tempfile.mkstemp(prefix=".nas2115-write-test-", dir=real)
+            os.close(fd)
+            os.remove(tp)
+        except Exception as e:
+            return "", "本地备份目录不可写：%s" % str(e)[:100]
+    return real, ""
 
 
 def _sp(name):
@@ -170,6 +204,14 @@ def normalize_cfg_updates(data):
             out[k] = s
         elif k == "PUSHPLUS_TOKEN":
             out[k] = str(v or "").strip()
+        elif k == "LOCAL_IMAGE_DIR":
+            s = str(v or "").strip()
+            if s:
+                real, err = _validate_local_image_dir(s, create=False)
+                if err:
+                    raise ValueError(err)
+                s = real
+            out[k] = s
         elif k in ("SOURCE_DIRS", "EXCLUDES", "CD2_URL", "CD2_USER", "CD2_PASS"):
             out[k] = str(v if v is not None else "").strip()
         else:
@@ -228,6 +270,9 @@ def write_cfg(cfg):
         "PUSH_DAILY_MAX=" + clean.get("PUSH_DAILY_MAX", "30"),
         "PUSH_DEDUPE_MIN=" + clean.get("PUSH_DEDUPE_MIN", "30"),
         "PUSH_ENABLED=" + clean.get("PUSH_ENABLED", "1"), "",
+        "# ===== 本地电脑快照镜像备份（仅手动操作）=====",
+        "# 本地目录必须位于 /volN、/mnt、/media 等存储卷内，留空表示未启用",
+        "LOCAL_IMAGE_DIR=" + q(clean.get("LOCAL_IMAGE_DIR", "")), "",
     ]
     for k, v in raw.items():
         if k not in DEFAULTS:
@@ -813,9 +858,13 @@ def qr_running():
     return proc_running("login_qr_web.py")
 
 
-def _launch_checked(args, log_name, script_name, label, wait=1.0, env=None):
+def _launch_checked(args, log_name, script_name, label, wait=1.0, env=None, conflict_names=None):
     """后台拉起脚本并关闭父进程日志 fd、检查重复运行与启动后秒退。"""
-    existing = procs_running(script_name) if script_name else []
+    names = [script_name] if script_name else []
+    for n in (conflict_names or []):
+        if n and n not in names:
+            names.append(n)
+    existing = procs_running(*names) if names else []
     if existing:
         return False, "%s已经在运行中（PID %s）" % (label, existing[0])
     os.makedirs(LOGS, exist_ok=True)
@@ -1341,6 +1390,7 @@ class Handler(BaseHTTPRequestHandler):
                                         "repair": read_json(_sp("repair.json"), None),
                                         "verify_image": read_json(_sp("verify_image.json"), None),
                                         "snapshot_image": read_json(_sp("snapshot_image.json"), None),
+                                        "snapshot_local": read_json(_sp("snapshot_local.json"), None),
                                         "restore": read_json(_sp("restore.json"), None),
                                         "restore_progress": read_json(_sp("restore_progress.json"), None),
                                         "restore_running": restore_running(),
@@ -1572,6 +1622,31 @@ class Handler(BaseHTTPRequestHandler):
                 if from115:
                     label = "从 115 下载 + " + label
                 return self._send(200, {"ok": True, "msg": "已启动：" + label})
+            if pth == "/api/snapshot_local":
+                vol = str(data.get("vol") or "root").strip()
+                if vol not in ("root", "1000", "1001", "1002"):
+                    return self._send(400, {"ok": False, "msg": "卷名不合法"})
+                raw_dir = str(data.get("dir") or "").strip() or str(read_cfg().get("LOCAL_IMAGE_DIR") or "").strip()
+                real, err = _validate_local_image_dir(raw_dir, create=True)
+                if err:
+                    return self._send(400, {"ok": False, "msg": err})
+                try:
+                    cur = read_cfg()
+                    cur["LOCAL_IMAGE_DIR"] = real
+                    write_cfg(cur)
+                except ValueError as e:
+                    return self._send(400, {"ok": False, "msg": str(e)})
+                if data.get("save_only"):
+                    return self._send(200, {"ok": True, "msg": "本地备份目录已保存：" + real, "dir": real})
+                args = [_py(), os.path.join(ROOT, "snapshot_image.py"), "--vol", vol,
+                        "--local", "--local-dir", real, "--manual"]
+                if data.get("incremental"):
+                    args.append("--incremental")
+                ok, msg = _launch_checked(args, "snapshot-local.out", "snapshot_image.py", "本地镜像备份",
+                                          wait=1.2, conflict_names=["restore.py", "verify_image.py"])
+                if ok:
+                    msg = "本地镜像备份已启动（%s）" % ("增量" if data.get("incremental") else "整体")
+                return self._send(200, {"ok": ok, "msg": msg, "dir": real})
             if pth == "/api/snapshot_image":
                 vol = str(data.get("vol") or "root").strip()
                 if vol not in ("root", "1000", "1001", "1002"):
@@ -1588,7 +1663,8 @@ class Handler(BaseHTTPRequestHandler):
                         args.append("--incremental")
                 elif data.get("incremental"):
                     args.append("--incremental")
-                ok, msg = _launch_checked(args, "snapshot-image.out", "snapshot_image.py", "镜像任务")
+                ok, msg = _launch_checked(args, "snapshot-image.out", "snapshot_image.py", "镜像任务",
+                                          conflict_names=["restore.py", "verify_image.py"])
                 if ok:
                     msg = "镜像任务已启动（打包 → 等窗口 → 上传）"
                 return self._send(200, {"ok": ok, "msg": msg})
@@ -1600,6 +1676,14 @@ class Handler(BaseHTTPRequestHandler):
                 ok, msg = _launch_checked([_py(), os.path.join(ROOT, "verify_system.py")], "system-runner.out",
                                           "verify_system.py", "回读校验")
                 return self._send(200, {"ok": ok, "msg": ("回读校验已启动（约 10 秒）" if ok else msg)})
+            if pth == "/api/verify_image":
+                vol = str(data.get("vol") or "root").strip()
+                if vol not in ("root", "1000", "1001", "1002"):
+                    return self._send(400, {"ok": False, "msg": "卷名不合法"})
+                ok, msg = _launch_checked([_py(), os.path.join(ROOT, "verify_image.py"), "--vol", vol],
+                                          "image-verify.out", "verify_image.py", "镜像回读", wait=1.0,
+                                          conflict_names=["snapshot_image.py", "restore.py"])
+                return self._send(200, {"ok": ok, "msg": ("镜像回读校验已启动（云端头尾 + 本地备份）" if ok else msg)})
             if pth == "/api/system_backup":
                 ok, msg = _launch_checked([_py(), os.path.join(ROOT, "backup_system.py")], "system-runner.out",
                                           "backup_system.py", "系统备份")
