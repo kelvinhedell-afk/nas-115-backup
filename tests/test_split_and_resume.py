@@ -604,5 +604,39 @@ class VerifyCloudSplitTests(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertIn("SHA1 不符", r["err"])
 
+
+class ReuseFullTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="nas2115-reuse-")
+        self.tmp = self._tmp.name
+        self._old_work = si.WORK
+        si.WORK = os.path.join(self.tmp, "snapshots")
+        os.makedirs(si.WORK)
+
+    def tearDown(self):
+        si.WORK = self._old_work
+        self._tmp.cleanup()
+
+    def test_finds_unregistered_full_baseline(self):
+        base = "snap-1000-20261230-151208"
+        _write(os.path.join(si.WORK, base + ".tar.zst"), b"archive")
+        _write(os.path.join(si.WORK, base + ".manifest.jsonl.zst"), b"manifest")
+        with mock.patch.object(inc, "load_chain", lambda: {}):
+            got = si._find_reusable_full("1000")
+        self.assertIsNotNone(got)
+        self.assertEqual(got[0], base + ".tar.zst")
+        self.assertEqual(got[1], base + ".manifest.jsonl.zst")
+
+    def test_prefers_chain_base(self):
+        _write(os.path.join(si.WORK, "snap-1000-20261230-151208.tar.zst"), b"old")
+        _write(os.path.join(si.WORK, "snap-1000-20261230-151208.manifest.jsonl.zst"), b"oldm")
+        base = "snap-1000-20261231-010000"
+        _write(os.path.join(si.WORK, base + ".tar.zst"), b"new")
+        _write(os.path.join(si.WORK, base + ".manifest.jsonl.zst"), b"newm")
+        with mock.patch.object(inc, "load_chain", lambda: {"1000": {
+                "base": base + ".tar.zst", "base_manifest": base + ".manifest.jsonl.zst"}}):
+            got = si._find_reusable_full("1000")
+        self.assertEqual(got[0], base + ".tar.zst")
+
 if __name__ == "__main__":
     unittest.main()

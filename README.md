@@ -56,13 +56,18 @@ Claude Code / Codex / Cursor / DSH 之类，把仓库链接给它并说：
 | Python 代码 | 12,506 行 / 26 个模块 |
 | 前端 | 1,846 行（单文件，无框架、无构建） |
 | HTTP 接口 | 39 个 |
-| 离线测试 | 143 条 Python 用例 + 23 条 UI 断言（不需要真 115 账号） |
+| 离线测试 | 145 条 Python 用例 + 23 条 UI 断言（不需要真 115 账号） |
 | 人类编写代码 | **0 行** |
 
 里面也如实写了 AI 翻过的车：CD2「上传成功」其实是幻觉、22 字节的空归档、备份把自己备份成 88 GB、大文件必断在 64 MB、用子串判进程导致误杀……以及为什么最后能跑通。
 → **[docs/AI-DEVELOPED.md](docs/AI-DEVELOPED.md)：这个项目是怎么写出来的**
 
 ---
+
+## v1.6.1 更新
+
+- **共享状态被覆盖后仍能复用已打包基线**：`state/snapshot_image.json` 由各卷共用，03:30 的 root 增量会覆盖 1000 卷的失败状态。现在启动全量镜像时，如果当前 state 不是本卷，会先查 `state/snap_chain.json`，再扫描 `state/snapshots/` 里本卷最新的完整归档+清单并复用，不再重新打包 1.2TB。
+- **回归测试**：新增 2 条基线发现/复用用例，全套 145 条 Python 用例 + 23 条 UI 断言通过。
 
 ## v1.6.0 更新
 
@@ -175,7 +180,7 @@ cron */15   selfcheck.py    ──► 18 项自检 + 自愈 + 写活动流
 
 不想碰命令行就用这个：安装包自带 Python 3.12 与全部依赖，装完点桌面图标即用。
 
-1. 到 [Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载 `nas2-115-1.6.0.fpk`
+1. 到 [Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载 `nas2-115-1.6.1.fpk`
 2. 飞牛桌面 → **应用中心** → 右上角「**手动安装**」→ 选择这个 .fpk → 安装
 3. 装完桌面出现「**115 自动备份**」图标，点进去用 `admin` 登录
 4. **初始密码**：安装日志里会打印；也可以在 SSH 里看

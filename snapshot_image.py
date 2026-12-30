@@ -1476,6 +1476,41 @@ def _register_new_base(vol, name, man_name, parts=None, sidecar=None, size=None)
     return chain
 
 
+def _find_reusable_full(vol):
+    """找可复用的完整基线（共享 state 被 root 增量覆盖后，靠链或目录兜底）。"""
+    try:
+        c = inc.load_chain().get(vol) or {}
+        base = os.path.basename(str(c.get("base") or ""))
+        man = os.path.basename(str(c.get("base_manifest") or ""))
+        if base and man:
+            rp, mp = os.path.join(WORK, base), os.path.join(WORK, man)
+            if (os.path.isfile(rp) and os.path.isfile(mp)
+                    and os.path.getsize(rp) > 0 and os.path.getsize(mp) > 0):
+                return base, man, rp, mp
+    except Exception:
+        pass
+    pat = re.compile(r"^snap-%s-\d{8}-\d{6}\.tar\.zst$" % re.escape(str(vol)))
+    best = None
+    try:
+        names = os.listdir(WORK)
+    except OSError:
+        names = []
+    for fn in names:
+        if not pat.match(fn):
+            continue
+        man = fn[:-len(".tar.zst")] + ".manifest.jsonl.zst"
+        rp, mp = os.path.join(WORK, fn), os.path.join(WORK, man)
+        try:
+            if (os.path.isfile(rp) and os.path.isfile(mp)
+                    and os.path.getsize(rp) > 0 and os.path.getsize(mp) > 0):
+                mt = max(os.path.getmtime(rp), os.path.getmtime(mp))
+                if best is None or mt > best[0]:
+                    best = (mt, fn, man, rp, mp)
+        except OSError:
+            continue
+    return best[1:] if best else None
+
+
 def run_full(a, c, gov):
     vol = a.vol
     os.makedirs(WORK, exist_ok=True)
@@ -1488,6 +1523,7 @@ def run_full(a, c, gov):
     man = os.path.join(WORK, man_name)
     now_s = time.time()
     reused = False
+    same_prev = False
     st_prev = _load_state()
     if (st_prev.get("vol") == vol and st_prev.get("incremental") is False
             and st_prev.get("stage") in ("packed", "uploading", "window_over", "verify_failed")):
@@ -1499,17 +1535,29 @@ def run_full(a, c, gov):
             base_name, man_name = ra, rm
             out, man = rp, mp
             reused = True
+            same_prev = True
             _log("复用上次已打包的基线归档（%s，跳过重新打包）" % base_name)
+    if not reused:
+        cand = _find_reusable_full(vol)
+        if cand:
+            base_name, man_name, out, man = cand
+            reused = True
+            _log("发现已打包的完整基线归档（%s），跳过重新打包" % base_name)
     if reused:
-        size = int(st_prev.get("size") or os.path.getsize(out))
-        entries = int(st_prev.get("entries") or 0)
+        size = int((st_prev.get("size") if same_prev else 0) or os.path.getsize(out))
+        entries = int((st_prev.get("entries") if same_prev else 0) or 0)
+        if not entries:
+            try:
+                entries = sum(1 for _ in inc._iter_manifest_lines(man))
+            except Exception:
+                entries = 0
         _patch_state(stage="packed", vol=vol, incremental=False,
-                     snapshot=st_prev.get("snapshot") or snap_name,
+                     snapshot=(st_prev.get("snapshot") if same_prev else None) or snap_name,
                      archive=base_name, file=base_name, manifest=man_name,
                      size=size, entries=entries, verified=False, err=None,
                      msg="复用已打包产物，准备上传", waiting_for=None,
-                     started=st_prev.get("started") or now_s,
-                     started_text=st_prev.get("started_text") or _fmt_ts(now_s),
+                     started=(st_prev.get("started") if same_prev else None) or now_s,
+                     started_text=(st_prev.get("started_text") if same_prev else None) or _fmt_ts(now_s),
                      pid=os.getpid(), uploading=False)
     else:
         _patch_state(stage="packing", vol=vol, incremental=False, snapshot=snap_name,
