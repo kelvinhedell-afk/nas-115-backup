@@ -36,10 +36,32 @@ def save_chain(c):
 def _iter_manifest_lines(path):
     """流式产出清单中的合法 JSON dict；zstd 非零退出或任一行损坏立即抛 ValueError。"""
     real = os.path.realpath(path)
-    if not os.path.isfile(real):
-        raise ValueError("清单文件不存在：%s" % path)
+    cat = None
+    if os.path.isfile(real):
+        cmd = ["zstd", "-dc", "--", real]
+    else:
+        sc = path + ".parts.json"
+        meta = None
+        try:
+            with open(sc, encoding="utf-8") as f:
+                meta = json.load(f)
+        except Exception:
+            meta = None
+        pmeta = []
+        if isinstance(meta, dict) and isinstance(meta.get("parts"), list):
+            pmeta = sorted([x for x in meta["parts"] if isinstance(x, dict)],
+                           key=lambda x: int(x.get("index", 0)))
+        paths = [os.path.join(os.path.dirname(real), os.path.basename(str(x.get("name") or "")))
+                 for x in pmeta]
+        if not paths or any(not os.path.isfile(q) for q in paths):
+            raise ValueError("清单文件不存在：%s" % path)
+        cat = subprocess.Popen(["cat"] + paths, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        cmd = ["zstd", "-dc", "-"]
     err_f = tempfile.TemporaryFile()
-    p = subprocess.Popen(["zstd", "-dc", "--", real], stdout=subprocess.PIPE, stderr=err_f)
+    p = subprocess.Popen(cmd, stdin=(cat.stdout if cat is not None else None),
+                         stdout=subprocess.PIPE, stderr=err_f)
+    if cat is not None:
+        cat.stdout.close()
     buf = b""
     line_no = 0
     try:
@@ -72,6 +94,10 @@ def _iter_manifest_lines(path):
             err_f.seek(0)
             err = err_f.read().decode("utf-8", "replace")[-300:]
             raise ValueError("清单解压失败(zstd rc=%s): %s" % (rc, err))
+        if cat is not None:
+            crc = cat.wait()
+            if crc != 0:
+                raise ValueError("清单分片读取失败(cat rc=%s): %s" % (crc, path))
         if buf.strip():
             line_no += 1
             try:
@@ -89,6 +115,13 @@ def _iter_manifest_lines(path):
         if p.poll() is None:
             p.kill()
         p.wait()
+        if cat is not None:
+            try:
+                if cat.poll() is None:
+                    cat.kill()
+                cat.wait()
+            except Exception:
+                pass
         err_f.close()
 
 

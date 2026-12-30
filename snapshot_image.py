@@ -44,6 +44,7 @@ import snapshot_incr as inc  # noqa: E402
 
 STATE_DIR = os.path.join(ROOT_DIR, "state")
 STATE = os.path.join(STATE_DIR, "snapshot_image.json")
+PENDING = os.path.join(STATE_DIR, "image_resume_pending.json")
 WORK = os.environ.get("SNAP_WORK") or os.path.join(STATE_DIR, "snapshots")
 SNAP = os.environ.get("SNAP_ROOT", "/vol1/@snapshot")
 LOGS = os.path.join(ROOT_DIR, "logs")
@@ -61,6 +62,9 @@ LOCAL_HEAD_TAIL = 1 << 20
 _API_CACHE = {}
 _STOP_NAME = "stop_snapshot_image"
 _CHUNK = 1 << 20
+SPLIT_DEFAULT = 100 * 1024 ** 3      # 115 单文件硬上限 115GB，默认 100GiB 分片留足余量
+SPLIT_CAP = 105 * 1024 ** 3          # 105GiB = 112.74GB(十进制) < 115GB
+SHA1_CACHE = os.path.join(STATE_DIR, "image_sha1_cache.json")
 
 
 def _act(action, msg="", lv="info", notify=None):
@@ -117,6 +121,33 @@ def _patch_state(**kw):
     st.update(kw)
     save(st)
     return st
+
+
+def _write_pending(vol, archive, manifest, resume_after, yielded_for_root=False, reason=""):
+    """跨 root 增量保留待续传记录：snapshot_image.json 是 root 与卷共用的，
+    03:30 root 增量会覆盖 1000 卷的 window_over，必须单独落一份 pending 供 selfcheck C5 恢复。"""
+    try:
+        rec = {"stage": "window_over", "incremental": False, "user_stopped": False,
+               "vol": str(vol), "archive": archive, "manifest": manifest,
+               "resume_after": resume_after, "yielded_for_root": bool(yielded_for_root),
+               "reason": str(reason or "")[:200], "ts_epoch": time.time(),
+               "ts": _fmt_ts()}
+        nasutil.atomic_write_json(PENDING, rec)
+    except Exception as e:
+        _log("写待续传记录失败：%s" % e, "warn")
+
+
+def _clear_pending(vol=None):
+    try:
+        if not os.path.exists(PENDING):
+            return
+        if vol is not None:
+            rec = _load_json_file(PENDING)
+            if rec and str(rec.get("vol")) != str(vol):
+                return
+        os.remove(PENDING)
+    except Exception:
+        pass
 
 
 def _load_json_file(path):
@@ -516,39 +547,303 @@ def _is_abort_exc(exc):
     return None
 
 
-class _Reader(object):
-    """带限速、窗口截止看门狗与配额记账的文件读包装器（支持 p115client SupportsRead / read_range）。"""
 
-    def __init__(self, path, size, gov, on_bytes=None, deadline=None, manual=False):
+def _check_stop():
+    p = os.path.join(STATE_DIR, _STOP_NAME)
+    if os.path.exists(p):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+        raise _AbortUpload("收到用户停止指令，本轮安全停止")
+
+
+def _split_bytes():
+    raw = os.environ.get("IMG_SPLIT_BYTES", "").strip()
+    if raw:
+        try:
+            v = int(raw)
+            if v > 0:
+                return min(v, SPLIT_CAP)
+        except Exception:
+            pass
+    raw = os.environ.get("IMG_SPLIT_GB", "").strip()
+    if raw:
+        try:
+            v = int(float(raw) * 1024 ** 3)
+            if v > 0:
+                return min(v, SPLIT_CAP)
+        except Exception:
+            pass
+    return SPLIT_DEFAULT
+
+
+def _load_sha1_cache():
+    try:
+        with open(SHA1_CACHE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_sha1_cache(d):
+    try:
+        nasutil.atomic_write_json(SHA1_CACHE, d)
+    except Exception as e:
+        _log("写 SHA1 缓存失败：%s" % e, "warn")
+
+
+def _sha1_range(path, offset=0, length=None, chunk=8 << 20, yield_at=None, progress=None):
+    h = hashlib.sha1()
+    offset = int(offset or 0)
+    total = os.path.getsize(path)
+    if length is None:
+        length = total - offset
+    length = int(length)
+    done = 0
+    with open(path, "rb") as f:
+        if offset:
+            f.seek(offset)
+        while done < length:
+            if yield_at and time.time() >= yield_at:
+                raise _AbortUpload("让路给 03:30 root 增量，本轮安全暂停")
+            _check_stop()
+            b = f.read(min(chunk, length - done))
+            if not b:
+                break
+            h.update(b)
+            done += len(b)
+            if progress:
+                progress(done, length)
+    if done != length:
+        raise RuntimeError("读取 %s 不完整（%d/%d）" % (os.path.basename(path), done, length))
+    return h.hexdigest().upper()
+
+
+def _ensure_hashes(path, name, part_size, yield_at=None):
+    """按 realpath+size+mtime_ns+part_size 缓存 SHA1。
+    单文件返回 (whole_sha1, None)；多分片只算每片 SHA1，返回 ("", parts)。
+    多分片每完成一片就落盘缓存，中断/让路后下次可复用已算好的分片。"""
+    real = os.path.realpath(path)
+    size = os.path.getsize(real)
+    mtime_ns = int(os.lstat(real).st_mtime_ns)
+    n = max(1, (size + part_size - 1) // part_size) if part_size > 0 else 1
+    cache = _load_sha1_cache()
+    ent = cache.get(real) if isinstance(cache.get(real), dict) else {}
+    same = (ent.get("size") == size and ent.get("mtime_ns") == mtime_ns
+            and ent.get("part_size") == part_size)
+    if same:
+        if n == 1:
+            if ent.get("sha1"):
+                return str(ent["sha1"]).upper(), None
+        else:
+            parts = ent.get("parts")
+            if isinstance(parts, list) and len(parts) == n:
+                ok = True
+                for i, p in enumerate(parts):
+                    if not (isinstance(p, dict) and p.get("sha1")
+                            and int(p.get("index", -1)) == i + 1
+                            and int(p.get("offset", -1)) == i * part_size
+                            and int(p.get("size", -1)) == min(part_size, size - i * part_size)):
+                        ok = False
+                        break
+                if ok:
+                    return "", [dict(p) for p in parts]
+    if n == 1:
+        _patch_state(stage="hashing", hashing=True, uploading=False, current_file=name,
+                     uploaded=0, pct=0.0, speed_bps=0, remote_size=0,
+                     sha1_done=0, sha1_pct=0.0, sha1_part_index=1, sha1_part_count=1,
+                     msg="正在计算归档 SHA1（0.0%）")
+        _log("开始计算 SHA1：%s（%.2f GB）" % (name, size / 1073741824.0))
+        last = [0.0]
+        def _pg(done, total):
+            now = time.time()
+            if now - last[0] < 5.0 and done < total:
+                return
+            last[0] = now
+            pct = round(done * 100.0 / total, 2) if total else 0.0
+            _patch_state(sha1_done=done, sha1_pct=pct, sha1_part_index=1, sha1_part_count=1,
+                         msg="正在计算归档 SHA1（%.1f%%）" % pct)
+        whole = _sha1_range(real, 0, size, yield_at=yield_at, progress=_pg)
+        cache[real] = {"size": size, "mtime_ns": mtime_ns, "part_size": part_size,
+                       "sha1": whole, "parts": None, "updated": _fmt_ts()}
+        _save_sha1_cache(cache)
+        _patch_state(hashing=False, sha1_done=size, sha1_pct=100.0)
+        _log("SHA1 计算完成：%s（%s）" % (name, whole[:12]))
+        return whole, None
+    old = {}
+    if same and isinstance(ent.get("parts"), list):
+        for p in ent["parts"]:
+            if isinstance(p, dict) and p.get("index"):
+                old[int(p["index"])] = p
+    _patch_state(stage="hashing", hashing=True, uploading=False, current_file=name,
+                 uploaded=0, pct=0.0, speed_bps=0, remote_size=0,
+                 sha1_done=0, sha1_pct=0.0, sha1_part_index=1, sha1_part_count=n,
+                 msg="正在计算分片 SHA1（0/%d）" % n)
+    _log("开始计算分片 SHA1：%s（%.2f GB，%d 片，每片 %.2f GB）" % (
+        name, size / 1073741824.0, n, part_size / 1073741824.0))
+    parts = []
+    done_base = 0
+    for i in range(n):
+        off = i * part_size
+        psz = min(part_size, size - off)
+        pname = "%s.part%03d" % (name, i + 1)
+        hit = old.get(i + 1)
+        if (hit and hit.get("sha1") and int(hit.get("offset", -1)) == off
+                and int(hit.get("size", -1)) == psz):
+            sha = str(hit["sha1"]).upper()
+            _log("分片 SHA1 命中缓存：%s（%s）" % (pname, sha[:12]))
+        else:
+            last = [0.0]
+            def _pg(done, total, _i=i):
+                now = time.time()
+                if now - last[0] < 5.0 and done < total:
+                    return
+                last[0] = now
+                overall = done_base + done
+                pct = round(overall * 100.0 / size, 2) if size else 0.0
+                _patch_state(sha1_done=overall, sha1_pct=pct, sha1_part_index=_i + 1,
+                             sha1_part_count=n,
+                             msg="正在计算分片 SHA1（%d/%d，%.1f%%）" % (_i + 1, n, pct))
+            sha = _sha1_range(real, off, psz, yield_at=yield_at, progress=_pg)
+        parts.append({"index": i + 1, "name": pname, "offset": off, "size": psz, "sha1": sha})
+        done_base += psz
+        cache[real] = {"size": size, "mtime_ns": mtime_ns, "part_size": part_size,
+                       "sha1": "", "parts": parts, "updated": _fmt_ts()}
+        _save_sha1_cache(cache)
+        _patch_state(sha1_done=done_base,
+                     sha1_pct=round(done_base * 100.0 / size, 2) if size else 100.0,
+                     sha1_part_index=i + 1, sha1_part_count=n)
+        _log("分片 SHA1 %d/%d 完成：%s（%s）" % (i + 1, n, pname, sha[:12]))
+    _patch_state(hashing=False, sha1_done=size, sha1_pct=100.0)
+    return "", parts
+
+
+def _root_yield_at(gov, vol, manual):
+    """非 root 卷全量/增量在 03:20 主动让路，释放全局锁给 03:30 的 root 增量。"""
+    if manual or str(vol) == "root":
+        return None
+    win = str(getattr(gov, "window", "") or "")
+    if "-" not in win:
+        return None
+    try:
+        from governor import _win_bounds, _in_span
+        t1, t2 = _win_bounds(win)
+        if not _in_span(datetime.time(3, 30), t1, t2):
+            return None
+    except Exception:
+        return None
+    now = datetime.datetime.now()
+    if now.hour == 3 and 20 <= now.minute < 30:
+        return now.timestamp()
+    target = now.replace(hour=3, minute=20, second=0, microsecond=0)
+    if now >= target:
+        target += datetime.timedelta(days=1)
+    return target.timestamp()
+
+
+def _root_resume_after(yield_at):
+    if not yield_at:
+        return _fmt_ts(time.time() + 900)
+    dt = datetime.datetime.fromtimestamp(yield_at)
+    r = dt.replace(hour=3, minute=45, second=0, microsecond=0)
+    if r <= datetime.datetime.now():
+        r += datetime.timedelta(days=1)
+    return _fmt_ts(r.timestamp())
+
+
+def _next_window_start(gov):
+    """下一个上传窗口开始时间（本地时间文本）；无窗口时返回 1 小时后。"""
+    try:
+        from governor import _win_bounds
+        t1, _t2 = _win_bounds(gov.window)
+        now = datetime.datetime.now()
+        target = now.replace(hour=t1.hour, minute=t1.minute, second=0, microsecond=0)
+        if target <= now:
+            target += datetime.timedelta(days=1)
+        return _fmt_ts(target.timestamp())
+    except Exception:
+        return _fmt_ts(time.time() + 3600)
+
+
+def _handle_yield(e, yield_at, gov=None, pending=None):
+    msg = str(e)
+    kw = dict(stage="window_over", uploading=False, hashing=False, verified=False,
+              err=msg, msg=msg, finished=_fmt_ts(), finished_epoch=time.time())
+    if "root 增量" in msg:
+        kw["yielded_for_root"] = True
+        kw["resume_after"] = _root_resume_after(yield_at)
+    if "停止" in msg:
+        kw["user_stopped"] = True
+    elif gov is not None and ("窗口" in msg or "时间窗" in msg or "离开上传" in msg):
+        # 上传时间窗结束：释放全局锁，等下一个窗口由 selfcheck C5 自动续传，
+        # 避免整夜占着 .snapshot_image.lock 挡住 03:30 的 root 增量。
+        kw["resume_after"] = _next_window_start(gov)
+    _patch_state(**kw)
+    if pending and pending.get("vol") is not None:
+        if kw.get("user_stopped"):
+            _clear_pending(pending.get("vol"))
+        elif kw.get("resume_after"):
+            _write_pending(pending.get("vol"), pending.get("archive"), pending.get("manifest"),
+                           kw.get("resume_after"), bool(kw.get("yielded_for_root")), msg)
+
+
+def _part_name(name, idx):
+    return "%s.part%03d" % (name, int(idx))
+
+
+def _sidecar_name(name):
+    return name + ".parts.json"
+
+
+class _Reader(object):
+    """带限速、窗口截止看门狗与配额记账的文件读包装器（支持 p115client SupportsRead / read_range）。
+    支持只读文件的一个区间（offset/length），供 >115GB 分片上传使用。"""
+
+    def __init__(self, path, size, gov, on_bytes=None, deadline=None, manual=False,
+                 offset=0, length=None, yield_at=None):
         self.f = open(path, "rb")
         self.name = path
-        self.size = size
+        self.full_size = os.fstat(self.f.fileno()).st_size
+        self.offset = int(offset or 0)
+        self.size = int(size) if size is not None else (self.full_size - self.offset)
         self.gov = gov
         self.rate = int(getattr(gov, "rate", 0) or 0)
         self.manual = bool(manual)
         self.deadline = deadline
+        self.yield_at = yield_at
         self.start_t = time.monotonic()
         self.sent = 0
         self.counted = 0
         self.last_ck = 0.0
         self.on_bytes = on_bytes
+        if self.offset:
+            self.f.seek(self.offset)
 
     def _guard(self):
         now = time.time()
         if not self.manual:
+            if self.yield_at and now >= self.yield_at:
+                raise _AbortUpload("让路给 03:30 root 增量，本轮安全暂停")
             if self.deadline and now > self.deadline:
                 raise _AbortUpload("已到上传时间窗结束时间，本轮安全停止")
             if getattr(self.gov, "window", "") and not self.gov.in_window():
                 raise _AbortUpload("已离开上传时间窗（%s），本轮停止" % self.gov.window)
-        if os.path.exists(os.path.join(STATE_DIR, _STOP_NAME)):
-            try:
-                os.remove(os.path.join(STATE_DIR, _STOP_NAME))
-            except OSError:
-                pass
-            raise _AbortUpload("收到用户停止指令，本轮安全停止")
+        _check_stop()
+
+    def _pos(self):
+        return max(0, self.f.tell() - self.offset)
 
     def read(self, n=-1):
         self._guard()
+        remaining = self.size - self._pos()
+        if remaining <= 0:
+            return b""
+        if n is None or n < 0:
+            n = remaining
+        else:
+            n = min(int(n), remaining)
         b = self.f.read(n)
         if b:
             self.sent += len(b)
@@ -572,19 +867,27 @@ class _Reader(object):
         if self.on_bytes and now - self.last_ck >= 3.0:
             self.last_ck = now
             try:
-                self.on_bytes(min(self.size, self.f.tell()), self.size)
+                self.on_bytes(min(self.size, self._pos()), self.size)
             except Exception:
                 pass
 
     def seek(self, off, whence=0):
-        r = self.f.seek(off, whence)
+        if whence == 0:
+            target = int(off)
+        elif whence == 1:
+            target = self._pos() + int(off)
+        elif whence == 2:
+            target = self.size + int(off)
+        else:
+            raise ValueError("invalid whence")
+        target = max(0, min(self.size, target))
+        self.f.seek(self.offset + target, 0)
         if whence == 0 and off == 0 and self.sent > 0:
-            # 重读（如 multipart 定位）不应重复计算速率起点，按文件绝对位置记账上限即可
             self.start_t = time.monotonic()
-        return r
+        return target
 
     def tell(self):
-        return self.f.tell()
+        return self._pos()
 
     def fileno(self):
         return self.f.fileno()
@@ -697,20 +1000,34 @@ def _clear_resume():
         pass
 
 
-def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False):
-    """上传单个文件（原生分片，支持跨轮/跨晚续传）并回读校验远端尺寸+SHA1。返回 (ok, err, remote_size, sha1)。"""
+def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False,
+           offset=0, length=None, precomputed_sha1=None, part_index=None,
+           part_count=None, overall_offset=0, overall_total=None, yield_at=None):
+    """上传单个文件/分片（原生分片，支持跨轮/跨晚续传）并回读校验远端尺寸+SHA1。
+    offset/length 用于只上传大文件的一个区间；返回 (ok, err, remote_size, sha1)。"""
     path = os.path.realpath(path)
     if not os.path.isfile(path):
         return False, "本地文件不存在：%s" % path, -1, ""
-    size = os.path.getsize(path)
+    full_size = os.path.getsize(path)
+    offset = int(offset or 0)
+    if length is None:
+        size = full_size - offset
+    else:
+        size = int(length)
+    if offset < 0 or size < 0 or offset + size > full_size:
+        return False, "上传区间非法（offset=%d size=%d full=%d）" % (offset, size, full_size), -1, ""
     try:
         mtime_ns = int(os.lstat(path).st_mtime_ns)
     except OSError as e:
         return False, "读取本地文件信息失败：%s" % e, -1, ""
-    try:
-        local_sha1 = sha1_file(path).upper()
-    except Exception as e:
-        return False, "计算本地 SHA1 失败：%s" % e, -1, ""
+    local_sha1 = str(precomputed_sha1 or "").strip().upper()
+    if not local_sha1:
+        try:
+            local_sha1 = _sha1_range(path, offset, size, yield_at=yield_at)
+        except _AbortUpload:
+            raise
+        except Exception as e:
+            return False, "计算本地 SHA1 失败：%s" % e, -1, ""
 
     api, client = _get_api_client()
     pid = _remote_pid(api, vol, create=True)
@@ -731,16 +1048,29 @@ def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False):
     part_mb = int(os.environ.get("IMG_PART_MB", "32") or 32)
     partsize = max(16, min(part_mb, 512)) * 1024 * 1024
     t0 = time.time()
+    overall_off = int(overall_offset or 0)
+    overall_tot = int(overall_total) if overall_total else (overall_off + size)
 
     def _on_bytes(done, tot):
-        _patch_state(stage="uploading", uploading=True, current_file=name, uploaded=done,
-                     pct=round(done * 100.0 / tot, 2) if tot else 0.0,
-                     speed_bps=int(done / max(1.0, time.time() - t0)))
+        local_done = max(0, min(int(done), size))
+        local_tot = int(tot) if tot else size
+        od = min(overall_off + local_done, overall_tot)
+        opct = (od * 100.0 / overall_tot) if overall_tot else 0.0
+        lpct = (local_done * 100.0 / local_tot) if local_tot else 0.0
+        kw = dict(stage="uploading", uploading=True, current_file=name,
+                  uploaded=od, pct=round(opct, 2),
+                  speed_bps=int(local_done / max(1.0, time.time() - t0)))
+        if part_index is not None:
+            kw["part_index"] = int(part_index)
+            kw["part_count"] = int(part_count or 0)
+            kw["part_pct"] = round(lpct, 2)
+        _patch_state(**kw)
 
     rec = _load_resume()
     if not (isinstance(rec, dict) and rec.get("name") == name and rec.get("pid") == int(pid)
             and rec.get("size") == size and rec.get("mtime_ns") == mtime_ns
-            and rec.get("partsize") == partsize and rec.get("url") and rec.get("upload_id")):
+            and rec.get("partsize") == partsize and rec.get("url") and rec.get("upload_id")
+            and rec.get("offset", offset) == offset):
         rec = {}
     else:
         _log("检测到上次未完成的分片上传，尝试续传：%s（upload_id=%s）" % (name, str(rec.get("upload_id"))[:16]))
@@ -753,8 +1083,12 @@ def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False):
             return False, "不在上传窗口内（%s）" % gov.window, -1, local_sha1
         reader = None
         try:
-            _patch_state(stage="uploading", uploading=True, current_file=name, uploaded=0, pct=0.0,
-                         upload_started=time.time(), upload_started_text=_fmt_ts())
+            _patch_state(stage="uploading", uploading=True, current_file=name,
+                         upload_started=time.time(), upload_started_text=_fmt_ts(),
+                         hashing=False, sha1_done=0, sha1_pct=0.0,
+                         part_index=int(part_index or 0), part_count=int(part_count or 0),
+                         part_pct=0.0)
+            _on_bytes(0, size)
             parts = []
             if rec.get("url") and rec.get("upload_id") and rec.get("callback"):
                 key = rec["url"]
@@ -793,8 +1127,10 @@ def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False):
                 # 没有 "url" 字段（那是 OpenAPI 的返回格式）。P115MultipartUpload.from_path
                 # 只适用于 OpenAPI，直接调用会在 data["url"] 处 KeyError。
                 # 这里直接调用 p115oss.upload_file_init，用 object 作为 multipart 的 key。
+                reader = _Reader(path, size, gov, on_bytes=_on_bytes, deadline=deadline,
+                                 manual=manual, offset=offset, length=size, yield_at=yield_at)
                 r = _oss_upload_init(
-                    path, pid=pid, filename=name, filesha1=local_sha1, filesize=size,
+                    reader, pid=pid, filename=name, filesha1=local_sha1, filesize=size,
                     user_id=getattr(client, "user_id", 0) or 0,
                     user_key=getattr(client, "user_key", "") or "")
                 if not isinstance(r, dict) or not r.get("state"):
@@ -822,15 +1158,17 @@ def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False):
                     raise RuntimeError("115 未返回分片上传任务 id")
                 rec = {"name": name, "pid": int(pid), "size": size, "mtime_ns": mtime_ns,
                        "partsize": partsize, "url": key, "callback": callback,
-                       "upload_id": upload_id, "ts": _fmt_ts()}
+                       "upload_id": upload_id, "offset": offset, "ts": _fmt_ts()}
                 _save_resume(rec)
 
+            if reader is None:
+                reader = _Reader(path, size, gov, on_bytes=_on_bytes, deadline=deadline,
+                                 manual=manual, offset=offset, length=size, yield_at=yield_at)
+            reader.seek(0)
             # 分片循环：所有 p115oss 调用均按位置传 key（url_or_key 为 positional-only）。
             skip_size = sum(int(p.get("Size") or 0) for p in parts)
             if skip_size:
                 _on_bytes(min(skip_size, size), size)
-            reader = _Reader(path, size, gov, on_bytes=_on_bytes, deadline=deadline, manual=manual)
-            if skip_size:
                 reader.seek(min(skip_size, size), 0)
             sent = [0]
 
@@ -890,9 +1228,15 @@ def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False):
         if best is not None:
             rsz = int(best.get("s"))
             dt = max(1.0, time.time() - t0)
-            _log("复核通过：%s（%.2f GB，耗时 %.0f 秒，均速 %.1f MB/s）" % (
-                name, rsz / 1073741824.0, dt, size / dt / 1048576.0))
-            _patch_state(uploading=False, uploaded=rsz, pct=100.0, remote_size=rsz)
+            extra = ("（分片 %s/%s）" % (part_index, part_count or "?")) if part_index is not None else ""
+            _log("复核通过：%s%s（%.2f GB，耗时 %.0f 秒，均速 %.1f MB/s）" % (
+                name, extra, rsz / 1073741824.0, dt, size / dt / 1048576.0))
+            od = min(overall_off + rsz, overall_tot)
+            opct = (od * 100.0 / overall_tot) if overall_tot else 100.0
+            kw = dict(uploading=False, uploaded=od, pct=round(opct, 2), remote_size=rsz)
+            if part_index is not None:
+                kw["part_pct"] = 100.0
+            _patch_state(**kw)
             return True, "", rsz, local_sha1
         if i < 4:
             time.sleep(3 * (i + 1))
@@ -902,8 +1246,124 @@ def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False):
     return False, why, -1, local_sha1
 
 
-def _wait_window_or_quota(gov, manual=False):
-    """返回 (ok, deadline_epoch_or_None, reason_str)。窗口内才继续。"""
+def upload_split(path, name, vol, cfgd, gov=None, deadline=None, manual=False, yield_at=None):
+    """上传一个逻辑归档：<=100GiB 走单文件，超过则切成 <115GB 的分片并上传 sidecar。
+    返回 dict：{ok, err, remote_size, sha1, size, part_size, parts, sidecar}。"""
+    path = os.path.realpath(path)
+    if not os.path.isfile(path):
+        return {"ok": False, "err": "本地文件不存在：%s" % path, "remote_size": -1, "sha1": "",
+                "size": -1, "part_size": 0, "parts": None, "sidecar": ""}
+    size = os.path.getsize(path)
+    part_size = _split_bytes()
+    n = max(1, (size + part_size - 1) // part_size) if part_size > 0 else 1
+    try:
+        whole, parts = _ensure_hashes(path, name, part_size, yield_at=yield_at)
+    except _AbortUpload:
+        raise
+    except Exception as e:
+        return {"ok": False, "err": "计算分片 SHA1 失败：%s" % e, "remote_size": -1, "sha1": "",
+                "size": size, "part_size": part_size, "parts": None, "sidecar": ""}
+    if n == 1 or not parts:
+        ok, err, rsz, sha = upload(path, name, vol, cfgd, gov, deadline=deadline, manual=manual,
+                                   precomputed_sha1=whole, yield_at=yield_at)
+        return {"ok": ok, "err": err, "remote_size": rsz, "sha1": sha, "size": size,
+                "part_size": part_size, "parts": None, "sidecar": ""}
+    api, _client = _get_api_client()
+    pid = _remote_pid(api, vol, create=True)
+    if not pid:
+        return {"ok": False, "err": "定位远端目录失败", "remote_size": -1, "sha1": "",
+                "size": size, "part_size": part_size, "parts": parts, "sidecar": ""}
+    try:
+        remote_items = api.items(pid)
+    except Exception as e:
+        return {"ok": False, "err": "读取远端目录失败：%s" % str(e)[:160], "remote_size": -1, "sha1": "",
+                "size": size, "part_size": part_size, "parts": parts, "sidecar": ""}
+    by_name = {}
+    for it in remote_items:
+        nm = it.get("n") or it.get("name")
+        if nm:
+            by_name.setdefault(nm, []).append(it)
+    done_parts = 0
+    for i, p in enumerate(parts):
+        if yield_at and time.time() >= yield_at:
+            raise _AbortUpload("让路给 03:30 root 增量，本轮安全暂停")
+        pname = p["name"]
+        psz = int(p["size"])
+        psha = str(p["sha1"]).upper()
+        hit = None
+        for it in by_name.get(pname, []):
+            try:
+                if int(it.get("s") or -1) != psz:
+                    continue
+            except Exception:
+                continue
+            rsha = str(it.get("sha") or it.get("sha1") or "").upper()
+            if rsha and rsha == psha:
+                hit = it
+                break
+        if hit is not None:
+            done_parts += 1
+            _log("分片已存在且校验一致，跳过：%s（%d/%d）" % (pname, i + 1, len(parts)))
+            _patch_state(uploaded=min(size, (i + 1) * part_size),
+                         pct=round(min(size, (i + 1) * part_size) * 100.0 / size, 2) if size else 100.0,
+                         part_index=i + 1, part_count=len(parts), parts_done=done_parts)
+            continue
+        _log("开始上传分片 %d/%d：%s（%.2f GB）" % (i + 1, len(parts), pname, psz / 1073741824.0))
+        ok, err, rsz, sha = upload(path, pname, vol, cfgd, gov, deadline=deadline, manual=manual,
+                                   offset=int(p["offset"]), length=psz, precomputed_sha1=psha,
+                                   part_index=i + 1, part_count=len(parts),
+                                   overall_offset=int(p["offset"]), overall_total=size,
+                                   yield_at=yield_at)
+        if not ok:
+            return {"ok": False, "err": "分片 %d/%d 上传失败：%s" % (i + 1, len(parts), err),
+                    "remote_size": -1, "sha1": "", "size": size, "part_size": part_size,
+                    "parts": parts, "sidecar": ""}
+        done_parts += 1
+        _patch_state(parts_done=done_parts)
+    sidecar_obj = {
+        "version": 1,
+        "archive": name,
+        "size": size,
+        "part_size": part_size,
+        "sha1": "",
+        "parts": [{"index": int(p["index"]), "name": p["name"], "offset": int(p["offset"]),
+                   "size": int(p["size"]), "sha1": str(p["sha1"]).upper()} for p in parts],
+        "created": _fmt_ts(),
+        "created_epoch": time.time(),
+    }
+    sidecar_name = _sidecar_name(name)
+    sidecar_path = os.path.join(WORK, sidecar_name)
+    os.makedirs(WORK, exist_ok=True)
+    try:
+        nasutil.atomic_write_json(sidecar_path, sidecar_obj)
+    except Exception as e:
+        return {"ok": False, "err": "写分片清单失败：%s" % e, "remote_size": -1, "sha1": "",
+                "size": size, "part_size": part_size, "parts": parts, "sidecar": ""}
+    try:
+        ssha = _sha1_range(sidecar_path, 0, os.path.getsize(sidecar_path), yield_at=yield_at)
+    except _AbortUpload:
+        raise
+    except Exception as e:
+        return {"ok": False, "err": "计算分片清单 SHA1 失败：%s" % e, "remote_size": -1, "sha1": "",
+                "size": size, "part_size": part_size, "parts": parts, "sidecar": sidecar_name}
+    _log("所有分片已上传，正在上传分片清单：%s" % sidecar_name)
+    ok, err, _rsz, _sha = upload(sidecar_path, sidecar_name, vol, cfgd, gov, deadline=deadline,
+                                 manual=manual, precomputed_sha1=ssha,
+                                 overall_offset=size, overall_total=size, yield_at=yield_at)
+    if not ok:
+        return {"ok": False, "err": "分片清单上传失败：%s" % err, "remote_size": -1, "sha1": "",
+                "size": size, "part_size": part_size, "parts": parts, "sidecar": sidecar_name}
+    _patch_state(stage="uploading", uploading=False, uploaded=size, pct=100.0, remote_size=size,
+                 part_index=len(parts), part_count=len(parts), parts_done=len(parts))
+    _log("分片归档上传并复核通过：%s（%d 片，%.2f GB）" % (name, len(parts), size / 1073741824.0))
+    return {"ok": True, "err": "", "remote_size": size, "sha1": "", "size": size,
+            "part_size": part_size, "parts": parts, "sidecar": sidecar_name}
+
+
+def _wait_window_or_quota(gov, manual=False, wait=True):
+    """返回 (ok, deadline_epoch_or_None, reason_str)。窗口内才继续。
+    wait=False 时不在窗口/配额用尽立即返回，由调用方落 window_over 并释放全局锁，
+    交给 image_resume 在下一个窗口自动续传（全量镜像不能整夜占锁挡住 03:30 root 增量）。"""
     start_img = os.environ.get("IMG_START", "").strip()
     while True:
         if os.path.exists(os.path.join(STATE_DIR, _STOP_NAME)):
@@ -930,6 +1390,8 @@ def _wait_window_or_quota(gov, manual=False):
         why = ("已到每日上传配额" if gov.budget_left() <= 0 else "不在上传窗口（%s）" % (gov.window or "全天"))
         if not in_win and start_img and datetime.datetime.now().strftime("%H:%M") < start_img:
             why = "等待每日镜像开始时间 %s" % start_img
+        if not wait:
+            return False, None, why
         nxt = gov.next_window_text() if gov.window else "不限时间窗"
         _patch_state(stage="waiting_window", waiting_for=why + "；" + nxt,
                      msg=why + "；" + nxt, uploading=False)
@@ -985,7 +1447,7 @@ def _local_cleanup(vol, chain, keep_work_dir):
         _log("清理本地旧快照产物 %d 个，释放 %.2f GB（云端已验证副本保留）" % (len(removed), freed / 1073741824.0))
 
 
-def _register_new_base(vol, name, man_name):
+def _register_new_base(vol, name, man_name, parts=None, sidecar=None, size=None):
     chain = inc.load_chain()
     old = chain.get(vol) or {}
     # 旧链备份到独立 key 供追溯（下划线前缀不会被 restore 当成卷）
@@ -995,13 +1457,21 @@ def _register_new_base(vol, name, man_name):
             bak.append({"base": old.get("base"), "increments": len(old.get("increments") or []),
                         "archived_at": _fmt_ts()})
             chain["_old_chains_" + vol] = bak[-5:]
-    chain[vol] = {
+    rec = {
         "base": name,
         "base_manifest": man_name,
         "increments": [],
         "updated": _fmt_ts(),
         "last_manifest": man_name,
     }
+    if size is not None:
+        rec["base_size"] = int(size)
+    if parts:
+        rec["base_parts"] = parts
+        rec["base_sidecar"] = sidecar or _sidecar_name(name)
+    elif sidecar:
+        rec["base_sidecar"] = sidecar
+    chain[vol] = rec
     inc.save_chain(chain)
     return chain
 
@@ -1009,6 +1479,7 @@ def _register_new_base(vol, name, man_name):
 def run_full(a, c, gov):
     vol = a.vol
     os.makedirs(WORK, exist_ok=True)
+    _clear_pending(vol)
     snap_name, src = _latest_snap_dir(vol)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     base_name = "snap-%s-%s.tar.zst" % (vol, stamp)
@@ -1053,54 +1524,109 @@ def run_full(a, c, gov):
         return 0
 
     manual = bool(gov.manual or a.manual or os.environ.get("NAS2115_MANUAL") == "1")
-    ok_w, deadline, why = _wait_window_or_quota(gov, manual=manual)
+    yield_at = _root_yield_at(gov, vol, manual)
+    # 清理上一轮残留的进度字段，避免 UI 把旧 100% 当本轮进度
+    _patch_state(uploaded=0, pct=0.0, speed_bps=0, remote_size=0, current_file=None,
+                 sha1_done=0, sha1_pct=0.0, sha1_part_index=0, sha1_part_count=0,
+                 part_index=0, part_count=0, parts_done=0, part_pct=0.0,
+                 hashing=False, uploading=False, yielded_for_root=False, resume_after=None,
+                 user_stopped=False)
+    part_size = _split_bytes()
+    pending = {"vol": vol, "archive": base_name, "manifest": man_name}
+    try:
+        _ensure_hashes(out, base_name, part_size, yield_at=yield_at)
+        _ensure_hashes(man, man_name, part_size, yield_at=yield_at)
+    except _AbortUpload as e:
+        _handle_yield(e, yield_at, gov, pending=pending)
+        return 4
+    ok_w, deadline, why = _wait_window_or_quota(gov, manual=manual, wait=False)
     if not ok_w:
-        _patch_state(stage="window_over", uploading=False, finished=_fmt_ts(), finished_epoch=time.time(),
-                     msg=why or "不在上传窗口/配额已用完", err=why)
+        stopped = ("停止" in str(why or ""))
+        resume_after = None if stopped else _next_window_start(gov)
+        _patch_state(stage="window_over", uploading=False, hashing=False, finished=_fmt_ts(),
+                     finished_epoch=time.time(), msg=why or "不在上传窗口/配额已用完", err=why,
+                     user_stopped=stopped, yielded_for_root=False,
+                     resume_after=resume_after)
+        if stopped:
+            _clear_pending(vol)
+        else:
+            _write_pending(vol, base_name, man_name, resume_after, False, why or "不在上传窗口")
         _act("镜像上传暂缓", why or "不在上传窗口", "info", notify=False)
         return 4
     _write_busy()
     try:
-        _patch_state(stage="uploading", uploading=True, upload_started=time.time(), upload_started_text=_fmt_ts(), msg="正在上传归档")
-        ok_a, err_a, rsz_a, _sha_a = upload(out, base_name, vol, c, gov, deadline=deadline, manual=manual)
-        if not ok_a:
+        _patch_state(stage="uploading", uploading=True, upload_started=time.time(),
+                     upload_started_text=_fmt_ts(), msg="正在上传归档")
+        res_a = upload_split(out, base_name, vol, c, gov, deadline=deadline, manual=manual,
+                             yield_at=yield_at)
+        if not res_a.get("ok"):
+            err_a = res_a.get("err") or "上传失败"
             stg = "window_over" if "窗口" in err_a else "verify_failed"
+            _log("全量归档上传失败：%s：%s" % (base_name, err_a), "error")
+            stopped_a = ("停止" in err_a)
+            resume_a = None if (stg != "window_over" or stopped_a) else _next_window_start(gov)
             _patch_state(stage=stg, uploading=False, verified=False, err=err_a, msg=err_a,
-                         finished=_fmt_ts(), finished_epoch=time.time())
+                         finished=_fmt_ts(), finished_epoch=time.time(), hashing=False,
+                         user_stopped=stopped_a,
+                         resume_after=resume_a)
+            if stg == "window_over" and not stopped_a:
+                _write_pending(vol, base_name, man_name, resume_a, False, err_a)
+            else:
+                _clear_pending(vol)
             _act("快照镜像上传失败", "%s：%s" % (base_name, err_a), "warn")
             return 4 if stg == "window_over" else 5
+        parts_a = res_a.get("parts")
+        sidecar_a = res_a.get("sidecar") or ""
         _patch_state(stage="uploading", msg="正在上传清单")
-        ok_m, err_m, _rsz_m, _sha_m = upload(man, man_name, vol, c, gov, deadline=deadline, manual=manual)
-        if not ok_m:
+        res_m = upload_split(man, man_name, vol, c, gov, deadline=deadline, manual=manual,
+                             yield_at=yield_at)
+        if not res_m.get("ok"):
+            err_m = res_m.get("err") or "上传失败"
             stg = "window_over" if "窗口" in err_m else "verify_failed"
+            _log("全量清单上传失败：%s：%s" % (man_name, err_m), "error")
+            stopped_m = ("停止" in err_m)
+            resume_m = None if (stg != "window_over" or stopped_m) else _next_window_start(gov)
             _patch_state(stage=stg, uploading=False, verified=False, err=err_m, msg=err_m,
-                         finished=_fmt_ts(), finished_epoch=time.time())
+                         finished=_fmt_ts(), finished_epoch=time.time(), hashing=False,
+                         user_stopped=stopped_m,
+                         resume_after=resume_m)
+            if stg == "window_over" and not stopped_m:
+                _write_pending(vol, base_name, man_name, resume_m, False, err_m)
+            else:
+                _clear_pending(vol)
             _act("快照清单上传失败", "%s：%s" % (man_name, err_m), "warn")
             return 4 if stg == "window_over" else 5
 
-        _register_new_base(vol, base_name, man_name)
+        _register_new_base(vol, base_name, man_name, parts=parts_a, sidecar=sidecar_a, size=size)
         inc.save_manifest_copy(vol, man)
         done_ts = _fmt_ts()
+        nparts = len(parts_a) if parts_a else 0
         _patch_state(stage="done", uploading=False, verified=True, err=None,
-                     size=size, remote_size=rsz_a, finished=done_ts, finished_epoch=time.time(),
+                     size=size, remote_size=res_a.get("remote_size", size),
+                     parts=nparts, part_count=nparts, parts_done=nparts,
+                     sidecar=sidecar_a or None,
+                     finished=done_ts, finished_epoch=time.time(),
                      msg="基线镜像与清单已上传并复核一致", manifest_at=time.time())
-        _act("快照基线镜像完成", "%s：%.2f GB，清单 %d 条，已复核" % (vol, size / 1073741824.0, entries), "info", notify=False)
+        _clear_pending(vol)
+        _act("快照基线镜像完成", "%s：%.2f GB，%d 片，清单 %d 条，已复核" % (
+            vol, size / 1073741824.0, max(1, nparts), entries), "info", notify=False)
         return 0
     except Blocked as e:
         set_blocked(int(os.environ.get("COOLDOWN_MIN", "120") or 120))
         _patch_state(stage="blocked", uploading=False, verified=False, err="115 风控：%s" % str(e)[:120],
                      finished=_fmt_ts(), finished_epoch=time.time())
+        _clear_pending(vol)
         _act("镜像上传触发 115 风控", str(e)[:140], "warn")
         return 2
     except _AbortUpload as e:
-        _patch_state(stage="window_over", uploading=False, verified=False, err=str(e), msg=str(e),
-                     finished=_fmt_ts(), finished_epoch=time.time())
+        _handle_yield(e, yield_at, gov, pending=pending)
         return 4
     except Exception as e:
         import traceback
         _log("全量镜像异常：%s\n%s" % (e, traceback.format_exc()[-1200:]), "error")
         _patch_state(stage="error", uploading=False, verified=False, err=str(e)[:240], msg=str(e)[:240],
                      finished=_fmt_ts(), finished_epoch=time.time())
+        _clear_pending(vol)
         _act("快照基线镜像异常", str(e)[:140], "error")
         return 1
     finally:
@@ -1210,31 +1736,51 @@ def run_incremental(a, c, gov):
             changed_n, deleted_n = len(changed), len(deleted)
 
         manual = bool(gov.manual or a.manual or os.environ.get("NAS2115_MANUAL") == "1")
+        yield_at = _root_yield_at(gov, vol, manual)
+        _patch_state(uploaded=0, pct=0.0, speed_bps=0, remote_size=0, current_file=None,
+                     sha1_done=0, sha1_pct=0.0, sha1_part_index=0, sha1_part_count=0,
+                     part_index=0, part_count=0, parts_done=0, part_pct=0.0,
+                     hashing=False, uploading=False, yielded_for_root=False, resume_after=None,
+                     user_stopped=False)
+        part_size = _split_bytes()
+        try:
+            _ensure_hashes(out, inc_name, part_size, yield_at=yield_at)
+            _ensure_hashes(man, man_name, part_size, yield_at=yield_at)
+            _ensure_hashes(dpath, delta_name, part_size, yield_at=yield_at)
+        except _AbortUpload as e:
+            _handle_yield(e, yield_at, gov)
+            return 4
         ok_w, deadline, why = _wait_window_or_quota(gov, manual=manual)
         if not ok_w:
-            _patch_state(stage="window_over", uploading=False, finished=_fmt_ts(), finished_epoch=time.time(),
-                         msg=why or "不在上传窗口/配额已用完", err=why)
+            _patch_state(stage="window_over", uploading=False, hashing=False, finished=_fmt_ts(),
+                         finished_epoch=time.time(), msg=why or "不在上传窗口/配额已用完", err=why,
+                         user_stopped=("停止" in str(why or "")))
             _act("增量上传暂缓", why or "不在上传窗口", "info", notify=False)
             return 4
 
         _write_busy()
         try:
             fails = []
+            rec_parts = {}
             for p, nm, label in ((out, inc_name, "增量包"), (man, man_name, "清单"), (dpath, delta_name, "删除清单")):
                 _patch_state(stage="uploading", uploading=True, msg="正在上传%s %s" % (label, nm))
-                ok, err, _rsz, _sh = upload(p, nm, vol, c, gov, deadline=deadline, manual=manual)
-                if not ok:
-                    fails.append("%s失败：%s" % (label, err))
+                res = upload_split(p, nm, vol, c, gov, deadline=deadline, manual=manual, yield_at=yield_at)
+                if not res.get("ok"):
+                    fails.append("%s失败：%s" % (label, res.get("err") or "上传失败"))
                     break
+                rec_parts[nm] = {"parts": res.get("parts"), "sidecar": res.get("sidecar") or ""}
             if fails:
                 msg = "；".join(fails)
                 stg = "window_over" if "窗口" in msg else "verify_failed"
+                _log("增量镜像上传失败：%s" % msg, "error")
                 _patch_state(stage=stg, uploading=False, verified=False, err=msg, msg=msg,
-                             finished=_fmt_ts(), finished_epoch=time.time())
+                             finished=_fmt_ts(), finished_epoch=time.time(),
+                             user_stopped=("停止" in msg))
                 _act("增量镜像上传未全部成功", "%s（已中止，未更新链，下轮会从旧基线重新比对）" % msg, "warn")
                 return 4 if stg == "window_over" else 5
 
             # 全部 3 件套上传且复核通过后才更新链！
+            rp_inc = rec_parts.get(inc_name) or {}
             rec = {
                 "name": inc_name,
                 "manifest": man_name,
@@ -1245,6 +1791,9 @@ def run_incremental(a, c, gov):
                 "size": int(isize),
                 "verified": True,
             }
+            if rp_inc.get("parts"):
+                rec["parts"] = rp_inc["parts"]
+                rec["sidecar"] = rp_inc.get("sidecar") or ""
             incs = [r for r in (cur_chain.get("increments") or []) if isinstance(r, dict) and r.get("name") != inc_name]
             incs.append(rec)
             cur_chain["increments"] = incs
@@ -1253,8 +1802,11 @@ def run_incremental(a, c, gov):
             chain[vol] = cur_chain
             inc.save_chain(chain)
             inc.save_manifest_copy(vol, man)
+            nparts = len(rp_inc.get("parts") or [])
             _patch_state(stage="done", uploading=False, verified=True, err=None,
-                         remote_size=isize, finished=rec["ts"], finished_epoch=time.time(),
+                         remote_size=isize, parts=nparts, part_count=nparts, parts_done=nparts,
+                         sidecar=rp_inc.get("sidecar") or None,
+                         finished=rec["ts"], finished_epoch=time.time(),
                          msg="增量 %d 改 / %d 删已上传并复核一致" % (changed_n, deleted_n))
             _act("快照增量完成", "卷 %s：变更 %d、删除 %d，增量包 %.1f MB（已复核）" % (
                 vol, changed_n, deleted_n, isize / 1048576.0), "info", notify=False)
@@ -1267,8 +1819,7 @@ def run_incremental(a, c, gov):
             _act("增量上传触发 115 风控", str(e)[:140], "warn")
             return 2
         except _AbortUpload as e:
-            _patch_state(stage="window_over", uploading=False, verified=False, err=str(e), msg=str(e),
-                         finished=_fmt_ts(), finished_epoch=time.time())
+            _handle_yield(e, yield_at, gov)
             return 4
         finally:
             _clear_busy()

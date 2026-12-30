@@ -53,16 +53,24 @@ Claude Code / Codex / Cursor / DSH 之类，把仓库链接给它并说：
 
 | 项 | 数量 |
 | --- | --- |
-| Python 代码 | 11,241 行 / 25 个模块 |
+| Python 代码 | 12,506 行 / 26 个模块 |
 | 前端 | 1,846 行（单文件，无框架、无构建） |
 | HTTP 接口 | 39 个 |
-| 离线测试 | 123 条 Python 用例 + 23 条 UI 断言（不需要真 115 账号） |
+| 离线测试 | 143 条 Python 用例 + 23 条 UI 断言（不需要真 115 账号） |
 | 人类编写代码 | **0 行** |
 
 里面也如实写了 AI 翻过的车：CD2「上传成功」其实是幻觉、22 字节的空归档、备份把自己备份成 88 GB、大文件必断在 64 MB、用子串判进程导致误杀……以及为什么最后能跑通。
 → **[docs/AI-DEVELOPED.md](docs/AI-DEVELOPED.md)：这个项目是怎么写出来的**
 
 ---
+
+## v1.6.0 更新
+
+- **修复 115 单文件 115GB 上限导致整卷镜像失败**：大于 100GiB 的全量镜像自动切成 `*.partNNN` 分片上传，并写 `*.parts.json` 清单；每片独立续传，已上传且 SHA1 一致的分片自动跳过。恢复、核对、增量链、删除清单与云端完整性回读全部支持分片（`cat 分片 | zstd -dc` 流式处理，不落地合并 1TB 大文件）。
+- **SHA1 计算有进度、可缓存、不重算**：新增 `state/image_sha1_cache.json`（按真实路径+大小+mtime 校验），打包/上传阶段写 `stage=hashing`、`sha1_done/sha1_pct`、分片进度，每 5 秒更新状态、每 60 秒写日志；续传不再从 0 重算 1.2TB，也不会再把上一轮残留的 100% 当成本轮进度。
+- **跨 03:30 root 增量的自动续传**：非 root 全量镜像在 03:20 主动让路并释放全局锁，03:30 root 增量正常跑，03:45 由 selfcheck C5 自动续传；独立的 `state/image_resume_pending.json` 避免共享状态被 root 增量覆盖后丢失续传任务。窗口结束同样自动等到下一个窗口续传；用户主动停止或增量任务绝不自动续传。
+- **失败有日志、恢复链路修复**：上传失败/中止分支补写 `logs/image-YYYYMMDD.log`；修复 `restore.py` 在赋值前使用 `extractables` 导致的 `NameError`；界面补充「计算 SHA1 校验中」与分片进度标签。
+- **离线测试**：新增分片上传/恢复/云端回读、SHA1 缓存、pending 自动续传、selfcheck C5、UI 标签等 20 条回归用例，全套 143 条 Python 用例 + 23 条 UI 断言通过。
 
 ## v1.5.0 更新
 
@@ -167,7 +175,7 @@ cron */15   selfcheck.py    ──► 18 项自检 + 自愈 + 写活动流
 
 不想碰命令行就用这个：安装包自带 Python 3.12 与全部依赖，装完点桌面图标即用。
 
-1. 到 [Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载 `nas2-115-1.5.0.fpk`
+1. 到 [Releases](https://github.com/kelvinhedell-afk/nas-115-backup/releases) 下载 `nas2-115-1.6.0.fpk`
 2. 飞牛桌面 → **应用中心** → 右上角「**手动安装**」→ 选择这个 .fpk → 安装
 3. 装完桌面出现「**115 自动备份**」图标，点进去用 `admin` 登录
 4. **初始密码**：安装日志里会打印；也可以在 SSH 里看

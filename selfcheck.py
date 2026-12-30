@@ -401,10 +401,46 @@ def c5():
     si = read_json(os.path.join(ROOT, "state", "snapshot_image.json"), {}) or {}
     st = si.get("stage")
     img_running = bool(proc_alive("snapshot_image.py"))
+    pending = None
+    try:
+        import image_resume
+        fn = getattr(image_resume, "pending_info", None)
+        if fn:
+            pending = fn()
+    except Exception:
+        pending = None
+    has_pending = isinstance(pending, dict)
+    src = si if st == "window_over" else (pending if has_pending else si)
     if st in ACTIVE_STAGES and not img_running:
         add("C5", "快照镜像", "fail",
             "上次停在「%s」，但 snapshot_image.py 进程已不在（可能被内存不足 OOM 杀掉或重启中断），请到「备份」页续传/重跑" % st,
             "标记中断待重跑")
+    elif st == "window_over" or has_pending:
+        resumed = None
+        rr = None
+        if not img_running and not src.get("incremental") and not src.get("user_stopped"):
+            try:
+                import image_resume
+                rr = image_resume.maybe_resume()
+                if rr.get("resumed"):
+                    img_running = True
+                    resumed = rr
+            except Exception as e:
+                add("C5", "快照镜像", "warn", "自动续传检查异常：%s" % str(e)[:100])
+        if resumed:
+            add("C5", "快照镜像", "ok", "窗口暂停后已自动续传（pid %s，原定 %s）" % (
+                resumed.get("pid"), src.get("resume_after") or "—"))
+        elif st != "window_over":
+            add("C5", "快照镜像", "ok" if img_running else "warn",
+                "有待续传的全量镜像（vol=%s，当前 state=%s）：%s" % (
+                    src.get("vol"), st, (rr or {}).get("why") or "等待续传"))
+        else:
+            why = ("增量任务不自动续传" if src.get("incremental") else
+                   ("用户已停止，不自动续传" if src.get("user_stopped") else
+                    ("等待 root 增量让路结束/窗口恢复" if (src.get("yielded_for_root") or src.get("resume_after")) else
+                     "等待人工续传")))
+            add("C5", "快照镜像", "ok" if img_running else "warn",
+                "窗口暂停（%s）：%s" % (st, why))
     elif st == "error":
         add("C5", "快照镜像", "fail", "上次失败：%s" % str(si.get("err") or si.get("error"))[:120])
     elif st in ("verify_failed", "blocked"):

@@ -33,6 +33,8 @@ INC_RE = re.compile(r"^snap-(" + VOL_PAT + r")-" + STAMP_PAT + r"\.inc\.tar\.zst
 DELTA_RE = re.compile(r"^snap-(" + VOL_PAT + r")-" + STAMP_PAT + r"\.delta\.json\.zst$")
 CFG_RE = re.compile(r"^sysconfig-.*\.tar\.zst$")
 BIN_RE = re.compile(r"^[0-9a-f]{12}-.*\.bin$")
+SIDECAR_SUFFIX = ".parts.json"
+PART_RE = re.compile(r"^.+\.part\d{3}$")
 
 # 115 直链带 f=1 时要求请求头 user-agent 与签发直链时完全一致
 DL_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -81,12 +83,83 @@ def sha1_file(p, chunk=1 << 20):
     return h.hexdigest()
 
 
+def _load_sidecar_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict) or not isinstance(d.get("parts"), list) or not d.get("parts"):
+            return None
+        return d
+    except Exception:
+        return None
+
+
+def _split_parts_paths(bundle, name, meta=None):
+    """逻辑文件名 -> 分片路径列表；sidecar 或任一分片缺失返回 None。"""
+    sc = os.path.join(bundle, name + SIDECAR_SUFFIX)
+    if not os.path.isfile(sc):
+        return None
+    meta = meta or _load_sidecar_file(sc)
+    if not meta:
+        return None
+    try:
+        parts = sorted([p for p in meta.get("parts") if isinstance(p, dict)],
+                       key=lambda x: int(x.get("index", 0)))
+    except Exception:
+        return None
+    if not parts:
+        return None
+    paths = []
+    for p in parts:
+        pn = os.path.basename(str(p.get("name") or ""))
+        if not pn:
+            return None
+        pp = os.path.join(bundle, pn)
+        if not os.path.isfile(pp):
+            return None
+        paths.append(pp)
+    return paths
+
+
+def _sidecar_for(path):
+    sc = path + SIDECAR_SUFFIX
+    return _load_sidecar_file(sc) if os.path.isfile(sc) else None
+
+
+def _logical_exists(p):
+    """逻辑归档是否存在：完整文件或 sidecar+全部分片。"""
+    if os.path.isfile(p):
+        return True
+    return bool(_split_parts_paths(os.path.dirname(p), os.path.basename(p)))
+
+
+def _all_increments(bundle):
+    """目录内所有增量归档逻辑名（完整文件 + 分片 sidecar）。"""
+    out = set()
+    for n in os.listdir(bundle):
+        if INC_RE.match(n) and os.path.isfile(os.path.join(bundle, n)):
+            out.add(n)
+        elif n.endswith(SIDECAR_SUFFIX):
+            base = n[:-len(SIDECAR_SUFFIX)]
+            if INC_RE.match(base) and _split_parts_paths(bundle, base):
+                out.add(base)
+    return out
+
+
 def inventory(bundle):
     items = {"snapshots": [], "increments": [], "deltas": [], "configs": [], "settings": [], "others": []}
-    for n in sorted(os.listdir(bundle)):
-        p = os.path.join(bundle, n)
-        if not os.path.isfile(p) or os.path.islink(p):
-            continue
+    names = sorted(os.listdir(bundle))
+    split_meta = {}
+    for n in names:
+        if n.endswith(SIDECAR_SUFFIX):
+            base = n[:-len(SIDECAR_SUFFIX)]
+            if not base:
+                continue
+            meta = _load_sidecar_file(os.path.join(bundle, n))
+            if meta:
+                split_meta[base] = meta
+
+    def classify(n, p):
         if INC_RE.match(n):
             items["increments"].append(p)
         elif DELTA_RE.match(n):
@@ -99,14 +172,68 @@ def inventory(bundle):
             items["settings"].append(p)
         else:
             items["others"].append(p)
+
+    seen = set()
+    for n in names:
+        p = os.path.join(bundle, n)
+        if n.endswith(SIDECAR_SUFFIX) or PART_RE.match(n):
+            continue
+        if not os.path.isfile(p) or os.path.islink(p):
+            continue
+        seen.add(n)
+        classify(n, p)
+    for base in sorted(split_meta):
+        if base in seen:
+            continue
+        if not _split_parts_paths(bundle, base, split_meta[base]):
+            continue
+        classify(base, os.path.join(bundle, base))
     return items
 
 
+def _zstd_test_parts(paths):
+    with tempfile.TemporaryFile() as zerr:
+        cat = subprocess.Popen(["cat"] + list(paths), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        z = subprocess.Popen(["zstd", "-t", "-q", "-"], stdin=cat.stdout, stderr=zerr)
+        cat.stdout.close()
+        try:
+            zrc = z.wait(timeout=3600)
+        except subprocess.TimeoutExpired:
+            z.kill(); zrc = z.wait()
+        try:
+            crc = cat.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            cat.kill(); crc = cat.wait()
+        zerr.seek(0)
+        msg = (zerr.read() or b"").decode("utf-8", "replace").strip()[-200:]
+    return (zrc == 0 and crc == 0), (msg or ("cat rc=%d" % crc if crc else ""))
+
+
 def check_archive(p):
-    """压缩完整性 + 已知内容寻址文件名的 sha256 前缀一致性"""
+    """压缩完整性 + 已知内容寻址文件名的 sha256 前缀一致性；支持分片归档。"""
     t0 = time.time()
     real = os.path.realpath(p)
     name = os.path.basename(p)
+    if not os.path.isfile(real):
+        meta = _sidecar_for(p)
+        paths = _split_parts_paths(os.path.dirname(p), name, meta) if meta else None
+        if not paths:
+            return {"file": name, "zstd_ok": False, "parts_ok": False, "name_hash_ok": None,
+                    "ok": False, "secs": round(time.time() - t0, 1), "err": "分片归档缺失或不完整"}
+        bad = []
+        for pm, pp in zip(sorted(meta.get("parts") or [], key=lambda x: int(x.get("index", 0))), paths):
+            try:
+                if int(pm.get("size", -1)) >= 0 and os.path.getsize(pp) != int(pm["size"]):
+                    bad.append("%s 大小不符" % os.path.basename(pp))
+                elif pm.get("sha1") and sha1_file(pp).upper() != str(pm["sha1"]).upper():
+                    bad.append("%s SHA1 不符" % os.path.basename(pp))
+            except Exception as e:
+                bad.append("%s 校验异常：%s" % (os.path.basename(pp), str(e)[:80]))
+        ok, err = _zstd_test_parts(paths)
+        return {"file": name, "zstd_ok": ok, "parts_ok": not bad, "name_hash_ok": None,
+                "ok": bool(ok and not bad), "parts": len(paths),
+                "secs": round(time.time() - t0, 1),
+                "err": ("；".join(bad)[:200] if bad else err)}
     is_zst = name.endswith(".zst")
     if is_zst:
         try:
@@ -130,7 +257,7 @@ def check_archive(p):
 
 
 def extract(p, staging):
-    """zstd 解压 -> tar 解包；两个进程退出码都必须为 0"""
+    """zstd 解压 -> tar 解包；所有进程退出码都必须为 0；支持分片归档（cat 串接后解压）。"""
     os.makedirs(staging, exist_ok=True)
     real = os.path.realpath(p)
     t0 = time.time()
@@ -138,8 +265,21 @@ def extract(p, staging):
             "--xattrs", "--xattrs-exclude=system.trim_acl", "--xattrs-exclude=system.posix_acl_access"]
     if os.geteuid() == 0:
         tcmd.append("--same-owner")
-    with tempfile.TemporaryFile() as zerr, tempfile.TemporaryFile() as terr:
-        z = subprocess.Popen(["zstd", "-dc", "--", real], stdout=subprocess.PIPE, stderr=zerr)
+    meta = None
+    paths = None
+    if not os.path.isfile(real):
+        meta = _sidecar_for(p)
+        paths = _split_parts_paths(os.path.dirname(p), os.path.basename(p), meta) if meta else None
+        if not paths:
+            return 1, 0.0, "分片归档缺失或不完整"
+    with tempfile.TemporaryFile() as zerr, tempfile.TemporaryFile() as terr, tempfile.TemporaryFile() as cerr:
+        cat = None
+        if paths:
+            cat = subprocess.Popen(["cat"] + list(paths), stdout=subprocess.PIPE, stderr=cerr)
+            z = subprocess.Popen(["zstd", "-dc", "-"], stdin=cat.stdout, stdout=subprocess.PIPE, stderr=zerr)
+            cat.stdout.close()
+        else:
+            z = subprocess.Popen(["zstd", "-dc", "--", real], stdout=subprocess.PIPE, stderr=zerr)
         t = subprocess.Popen(tcmd, stdin=z.stdout, stdout=subprocess.DEVNULL, stderr=terr)
         z.stdout.close()
         try:
@@ -152,11 +292,19 @@ def extract(p, staging):
         except subprocess.TimeoutExpired:
             z.kill()
             zrc = z.wait()
-        zerr.seek(0); terr.seek(0)
-        msg = ((terr.read() or b"") + b"\n" + (zerr.read() or b"")).decode("utf-8", "replace").strip()[-300:]
-    rc = 0 if (zrc == 0 and trc == 0) else (trc or zrc or 1)
+        crc = 0
+        if cat is not None:
+            try:
+                crc = cat.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                cat.kill(); crc = cat.wait()
+        zerr.seek(0); terr.seek(0); cerr.seek(0)
+        msg = ((terr.read() or b"") + b"\n" + (zerr.read() or b"") + b"\n" + (cerr.read() or b"")).decode("utf-8", "replace").strip()[-300:]
+    rc = 0 if (zrc == 0 and trc == 0 and crc == 0) else (trc or zrc or crc or 1)
     if zrc != 0 and trc == 0:
         msg = ("zstd 解压异常退出（rc=%d，压缩包可能截断或损坏）：" % zrc) + msg
+    if crc != 0 and rc == 0:
+        msg = ("cat 读取分片异常（rc=%d）：" % crc) + msg
     return rc, round(time.time() - t0, 1), msg
 
 
@@ -179,7 +327,20 @@ def delta_name_for(inc_archive):
 def find_manifest(bundle, archive):
     """只认与归档严格同名的清单——绝不拿别的时间点清单张冠李戴"""
     p = os.path.join(os.path.realpath(bundle), manifest_name_for(archive))
-    return p if os.path.isfile(p) else None
+    if os.path.isfile(p):
+        return p
+    if _split_parts_paths(os.path.realpath(bundle), os.path.basename(p)):
+        return p
+    return None
+
+
+def _logical_mtime(p):
+    for q in (p, p + SIDECAR_SUFFIX):
+        try:
+            return os.path.getmtime(q)
+        except OSError:
+            pass
+    return 0.0
 
 
 def _safe_target(staging, rel):
@@ -200,11 +361,25 @@ def _safe_target(staging, rel):
 
 
 def _read_delta_json(dpath):
-    p = subprocess.run(["zstd", "-dc", "--", os.path.realpath(dpath)],
-                       capture_output=True, timeout=600)
-    if p.returncode != 0:
-        raise RuntimeError("删除清单解压失败（zstd rc=%d）" % p.returncode)
-    d = json.loads(p.stdout.decode("utf-8"))
+    real = os.path.realpath(dpath)
+    if os.path.isfile(real):
+        p = subprocess.run(["zstd", "-dc", "--", real], capture_output=True, timeout=600)
+        rc = p.returncode
+        raw = p.stdout
+    else:
+        paths = _split_parts_paths(os.path.dirname(dpath), os.path.basename(dpath))
+        if not paths:
+            raise RuntimeError("删除清单不存在或不完整：%s" % os.path.basename(dpath))
+        cat = subprocess.Popen(["cat"] + list(paths), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        z = subprocess.Popen(["zstd", "-dc", "-"], stdin=cat.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        cat.stdout.close()
+        raw = z.communicate(timeout=600)[0]
+        zrc = z.returncode
+        crc = cat.wait(timeout=60)
+        rc = zrc if zrc != 0 else crc
+    if rc != 0:
+        raise RuntimeError("删除清单解压失败（zstd/cat rc=%d）" % rc)
+    d = json.loads(raw.decode("utf-8"))
     if not isinstance(d, dict):
         raise RuntimeError("删除清单格式不是对象")
     return d
@@ -338,8 +513,15 @@ def compare(p, staging):
     t0 = time.time()
     tcmd = ["tar", "-C", staging, "-df", "-", "--numeric-owner",
             "--xattrs", "--xattrs-exclude=system.trim_acl", "--xattrs-exclude=system.posix_acl_access"]
-    with tempfile.TemporaryFile() as zerr, tempfile.TemporaryFile() as terr:
-        z = subprocess.Popen(["zstd", "-dc", "--", real], stdout=subprocess.PIPE, stderr=zerr)
+    paths = None if os.path.isfile(real) else _split_parts_paths(os.path.dirname(p), os.path.basename(p))
+    with tempfile.TemporaryFile() as zerr, tempfile.TemporaryFile() as terr, tempfile.TemporaryFile() as cerr:
+        cat = None
+        if paths:
+            cat = subprocess.Popen(["cat"] + list(paths), stdout=subprocess.PIPE, stderr=cerr)
+            z = subprocess.Popen(["zstd", "-dc", "-"], stdin=cat.stdout, stdout=subprocess.PIPE, stderr=zerr)
+            cat.stdout.close()
+        else:
+            z = subprocess.Popen(["zstd", "-dc", "--", real], stdout=subprocess.PIPE, stderr=zerr)
         t = subprocess.Popen(tcmd, stdin=z.stdout, stdout=subprocess.PIPE, stderr=terr)
         z.stdout.close()
         out_lines = []
@@ -354,10 +536,16 @@ def compare(p, staging):
             zrc = z.wait(timeout=60)
         except subprocess.TimeoutExpired:
             z.kill(); zrc = z.wait()
+        crc = 0
+        if cat is not None:
+            try:
+                crc = cat.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                cat.kill(); crc = cat.wait()
         terr.seek(0)
         terr_txt = (terr.read() or b"").decode("utf-8", "replace").strip()
     diffs = [l for l in out_lines if l.strip()]
-    rc = 0 if (zrc == 0 and trc == 0) else (trc or zrc or 1)
+    rc = 0 if (zrc == 0 and trc == 0 and crc == 0) else (trc or zrc or crc or 1)
     return {"rc": rc, "zrc": zrc, "diffs": diffs[:20], "diff_count_sample": len(diffs),
             "truncated": len(diffs) >= 500 or out_bytes >= (8 << 20),
             "err": terr_txt[-200:], "secs": round(time.time() - t0, 1)}
@@ -452,8 +640,78 @@ def _remote_cid(api, parts):
     return pid, None
 
 
+def _dl_item(client, item, dest, rate, label, expect_size=None, expect_sha1=None):
+    """下载单个 115 文件（支持 .part 断点续传与大小/SHA1 校验）。返回 {skipped,size}。"""
+    name = item.get("n") or os.path.basename(dest)
+    size = int(item.get("s") or -1)
+    if expect_size is not None and expect_size >= 0:
+        size = int(expect_size)
+    pc = item.get("pc")
+    rsha = str(item.get("sha") or "").strip().upper()
+    if not re.fullmatch(r"[0-9A-F]{40}", rsha):
+        rsha = ""
+    if expect_sha1:
+        rsha = str(expect_sha1).strip().upper()
+    final = dest
+    part = final + ".part"
+
+    def local_ok():
+        if not os.path.isfile(final):
+            return False
+        if size >= 0 and os.path.getsize(final) != size:
+            return False
+        if rsha and sha1_file(final).upper() != rsha:
+            return False
+        return True
+
+    if local_ok():
+        log("已存在且校验一致，跳过下载：%s" % name)
+        return {"name": name, "size": size, "skipped": True}
+    last_err = ""
+    for attempt in range(10):
+        url = _get_url(client, pc) if pc else ""
+        if not url:
+            last_err = "获取下载地址失败"
+            log("获取下载地址失败（第 %d 次）：%s" % (attempt + 1, name))
+            time.sleep(5 * (attempt + 1))
+            continue
+        have = os.path.getsize(part) if os.path.exists(part) else 0
+        if size > 0 and have >= size:
+            os.remove(part)
+            have = 0
+        args = ["curl", "-sS", "-L", "--fail", "--connect-timeout", "30", "-A", DL_UA]
+        if have > 0:
+            args += ["-C", "-"]
+        if rate:
+            args += ["--limit-rate", "%dk" % max(64, rate // 1024)]
+        args += ["-o", part, url]
+        t0 = time.time()
+        with tempfile.TemporaryFile() as ef:
+            cp = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=ef, timeout=6 * 3600)
+        got = os.path.getsize(part) if os.path.exists(part) else 0
+        dt = max(1.0, time.time() - t0)
+        log("下载 %s 第%d次：本次 %.0f MB（%.1f MB/s，rc=%d）" % (
+            name, attempt + 1, max(0, got - have) / 1048576, max(0, got - have) / dt / 1048576, cp.returncode))
+        # 断点续传被服务端拒绝（416/exit 33 等）且本地无进展：清掉 .part 下轮重下
+        if cp.returncode != 0 and got == have and have > 0 and os.path.exists(part):
+            os.remove(part)
+        if size > 0 and got > size:
+            os.remove(part)
+        done_now = (size > 0 and os.path.exists(part) and os.path.getsize(part) == size) if os.path.exists(part) else (size < 0 and cp.returncode == 0)
+        if done_now and cp.returncode == 0:
+            os.replace(part, final)
+            break
+        last_err = "curl rc=%d" % cp.returncode
+        time.sleep(3)
+    if not local_ok():
+        raise RuntimeError("下载或 SHA1 校验未通过：%s（%s）" % (name, last_err or "重试耗尽"))
+    log("下载完成并核对通过：%s" % name)
+    return {"name": name, "size": size, "skipped": False}
+
+
 def download_from_115(vol, dest, base_name=None):
-    """从 115 下载指定/最新全量基线 + 精确清单 + 该链有序增量（含 delta 与清单），并核对大小/SHA1"""
+    """从 115 下载指定/最新全量基线 + 精确清单 + 该链有序增量（含 delta 与清单），并核对大小/SHA1。
+    支持分片归档：先取 .parts.json，再逐片下载并用每片 SHA1 校验；恢复阶段按分片串接解压，不额外拼接整包。"""
     sys.path.insert(0, ROOT)
     import doh
     doh.install()
@@ -469,19 +727,47 @@ def download_from_115(vol, dest, base_name=None):
     if pid is None:
         raise RuntimeError("115 上找不到目录：%s（缺 %s）" % ("/".join(parts), missing))
     files = [i for i in api.items(pid) if i.get("n")]
-    by_name = {i["n"]: i for i in files}
-    snaps = sorted([i for i in files if SNAP_RE.match(i["n"])], key=lambda x: x["n"])
+    by_name = {}
+    for it in files:
+        by_name.setdefault(it["n"], it)
+    os.makedirs(dest, exist_ok=True)
+    rate = _rate_bps()
+
+    # 1. 先下载并解析所有分片清单（sidecar 很小）
+    split_meta = {}
+    for it in files:
+        n = it["n"]
+        if not n.endswith(SIDECAR_SUFFIX):
+            continue
+        base = n[:-len(SIDECAR_SUFFIX)]
+        if not base:
+            continue
+        sc_local = os.path.join(dest, n)
+        try:
+            _dl_item(client, it, sc_local, rate, n)
+        except Exception as e:
+            raise RuntimeError("下载分片清单失败：%s（%s）" % (n, str(e)[:140]))
+        meta = _load_sidecar_file(sc_local)
+        if not meta:
+            raise RuntimeError("分片清单无法解析：%s" % n)
+        if meta.get("archive") and meta["archive"] != base:
+            raise RuntimeError("分片清单 archive 与文件名不一致：%s" % n)
+        split_meta[base] = meta
+
+    # 2. 发现逻辑归档（完整单文件 + 分片归档）
+    full_snaps = [n for n in by_name if SNAP_RE.match(n)]
+    split_snaps = [b for b in split_meta if SNAP_RE.match(b)]
+    snaps = sorted(set(full_snaps + split_snaps))
     if not snaps:
         raise RuntimeError("该目录下没有全量基线归档（排除 .inc.tar.zst 后为空）")
     if base_name:
-        hit = [i for i in snaps if i["n"] == base_name]
-        if not hit:
+        if base_name not in snaps:
             raise RuntimeError("115 上找不到指定基线：%s" % base_name)
-        newest = hit[0]
+        newest_name = base_name
     else:
-        newest = snaps[-1]
+        newest_name = snaps[-1]
 
-    base = newest["n"].removesuffix(".tar.zst")
+    base = newest_name.removesuffix(".tar.zst")
     chain_all = {}
     try:
         chain_all = inc.load_chain() or {}
@@ -489,95 +775,79 @@ def download_from_115(vol, dest, base_name=None):
         chain_all = {}
     c = chain_all.get(vol) if isinstance(chain_all.get(vol), dict) else None
     inc_names = []
-    if c and c.get("base") == newest["n"]:
+    if c and c.get("base") == newest_name:
         inc_names = [r["name"] for r in (c.get("increments") or []) if isinstance(r, dict) and r.get("name")]
         os.makedirs(dest, exist_ok=True)
         nasutil.atomic_write_json(os.path.join(dest, "snap_chain.json"), {vol: c})
     else:
-        bts = SNAP_RE.match(newest["n"]).group(2)
-        incs = sorted([i["n"] for i in files if INC_RE.match(i["n"]) and i["n"][:len("snap-" + vol + "-")] == "snap-" + vol + "-"
-                       and INC_RE.match(i["n"]).group(2) > bts], key=lambda x: x)
+        bts = SNAP_RE.match(newest_name).group(2)
+        full_incs = [n for n in by_name if INC_RE.match(n)]
+        split_incs = [b for b in split_meta if INC_RE.match(b)]
+        incs = sorted([n for n in set(full_incs + split_incs)
+                       if INC_RE.match(n).group(1) == vol and INC_RE.match(n).group(2) > bts])
         inc_names = incs
+
+    def desc_for(nm):
+        if nm in by_name:
+            return {"kind": "full", "item": by_name[nm]}
+        if nm in split_meta:
+            return {"kind": "split", "meta": split_meta[nm]}
+        return None
 
     targets_map = {}
     def add_t(nm, required=True):
-        it = by_name.get(nm)
-        if not it:
+        d = desc_for(nm)
+        if not d:
             if required:
                 raise RuntimeError("恢复所需文件在 115 上缺失：%s" % nm)
             return
-        targets_map[nm] = it
+        targets_map[nm] = d
 
-    add_t(newest["n"], True)
-    add_t(manifest_name_for(newest["n"]), False)
+    add_t(newest_name, True)
+    add_t(manifest_name_for(newest_name), False)
     for nm in inc_names:
         add_t(nm, True)
         add_t(delta_name_for(nm), False)
         add_t(manifest_name_for(nm), False)
 
-    targets = list(targets_map.values())
-    os.makedirs(dest, exist_ok=True)
+    targets = list(targets_map.items())
     results = []
-    rate = _rate_bps()
-    for idx, it in enumerate(targets):
-        name = it["n"]
-        size = int(it.get("s") or -1)
-        pc = it.get("pc")
-        rsha = (it.get("sha") or "").strip().upper() if isinstance(it.get("sha"), str) else ""
-        if rsha and not re.fullmatch(r"[0-9A-F]{40}", rsha):
-            rsha = ""
-        final = os.path.join(dest, name)
-        part = final + ".part"
-        def local_ok():
-            if not os.path.isfile(final):
-                return False
-            if size >= 0 and os.path.getsize(final) != size:
-                return False
-            if rsha and sha1_file(final).upper() != rsha:
-                return False
-            return True
-        if local_ok():
-            log("已存在且校验一致，跳过下载：%s" % name)
-            results.append({"name": name, "size": size, "skipped": True, "sha1_ok": True})
+    for idx, (name, desc) in enumerate(targets):
+        prog("downloading", "%s (文件 %d/%d)" % (name, idx + 1, len(targets)))
+        if desc["kind"] == "full":
+            r = _dl_item(client, desc["item"], os.path.join(dest, name), rate, name)
+            results.append({"name": name, "size": r["size"], "skipped": r["skipped"], "sha1_ok": True})
             continue
-        for attempt in range(10):
-            url = _get_url(client, pc) if pc else ""
-            if not url:
-                log("获取下载地址失败（第 %d 次）：%s" % (attempt + 1, name))
-                time.sleep(5 * (attempt + 1))
-                continue
-            have = os.path.getsize(part) if os.path.exists(part) else 0
-            if size > 0 and have >= size:
-                os.remove(part)
-                have = 0
-            args = ["curl", "-sS", "-L", "--fail", "--connect-timeout", "30", "-A", DL_UA]
-            if have > 0:
-                args += ["-C", "-"]
-            if rate:
-                args += ["--limit-rate", "%dk" % max(64, rate // 1024)]
-            args += ["-o", part, url]
-            t0 = time.time()
-            with tempfile.TemporaryFile() as ef:
-                cp = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=ef, timeout=6 * 3600)
-            got = os.path.getsize(part) if os.path.exists(part) else 0
-            dt = max(1.0, time.time() - t0)
-            log("下载 %s 第%d次：本次 %.0f MB（%.1f MB/s，rc=%d）" % (
-                name, attempt + 1, max(0, got - have) / 1048576, max(0, got - have) / dt / 1048576, cp.returncode))
-            # 断点续传被服务端拒绝（416/exit 33 等）且本地无进展：清掉 .part 下轮重下
-            if cp.returncode != 0 and got == have and have > 0 and os.path.exists(part):
-                os.remove(part)
-            if size > 0 and got > size:
-                os.remove(part)
-            done_now = (size > 0 and os.path.getsize(part) == size) if os.path.exists(part) else (size < 0 and cp.returncode == 0)
-            if done_now and cp.returncode == 0:
-                os.replace(part, final)
-                break
-            prog("downloading", "%s (文件 %d/%d)" % (name, idx + 1, len(targets)))
-            time.sleep(3)
-        if not local_ok():
-            raise RuntimeError("下载或 SHA1 校验未通过：%s" % name)
-        log("下载完成并核对通过：%s" % name)
-        results.append({"name": name, "size": size, "skipped": False, "sha1_ok": True})
+        meta = desc["meta"]
+        pmeta = sorted([p for p in (meta.get("parts") or []) if isinstance(p, dict)],
+                       key=lambda x: int(x.get("index", 0)))
+        if not pmeta:
+            raise RuntimeError("分片清单为空：%s" % name)
+        total = int(meta.get("size") or 0)
+        if total and sum(int(p.get("size") or 0) for p in pmeta) != total:
+            raise RuntimeError("分片清单大小合计不一致：%s" % name)
+        all_skip = True
+        for j, pm in enumerate(pmeta):
+            pname = os.path.basename(str(pm.get("name") or (name + ".part%03d" % int(pm.get("index", j + 1)))))
+            it = by_name.get(pname)
+            if not it:
+                raise RuntimeError("分片在 115 上缺失：%s" % pname)
+            psz = int(pm.get("size") or -1)
+            psha = str(pm.get("sha1") or "").strip().upper()
+            rsize = int(it.get("s") or -1)
+            if psz >= 0 and rsize >= 0 and rsize != psz:
+                raise RuntimeError("分片大小与清单不一致：%s（远端 %d，清单 %d）" % (pname, rsize, psz))
+            rsha = str(it.get("sha") or "").strip().upper()
+            if rsha and psha and rsha != psha:
+                raise RuntimeError("分片 SHA1 与清单不一致：%s" % pname)
+            exp_sha = psha if re.fullmatch(r"[0-9A-F]{40}", psha) else (rsha if re.fullmatch(r"[0-9A-F]{40}", rsha) else "")
+            prog("downloading", "%s (分片 %d/%d，文件 %d/%d)" % (pname, j + 1, len(pmeta), idx + 1, len(targets)))
+            r = _dl_item(client, it, os.path.join(dest, pname), rate, pname,
+                         expect_size=(psz if psz >= 0 else None), expect_sha1=exp_sha)
+            if not r["skipped"]:
+                all_skip = False
+            results.append({"name": pname, "size": r["size"], "skipped": r["skipped"], "sha1_ok": True})
+        results.append({"name": name, "size": total, "parts": len(pmeta), "skipped": all_skip, "sha1_ok": True})
     return results
 
 
@@ -667,21 +937,21 @@ def apply_chain(bundle, base_archive, staging, chain_rec=None, inc_names=None):
         ordered = [r["name"] for r in chain_rec.get("increments") or []
                    if isinstance(r, dict) and r.get("name")]
     else:
-        ordered = sorted([f for f in os.listdir(bundle)
-                          if INC_RE.match(f) and INC_RE.match(f).group(1) == bvol
+        ordered = sorted([f for f in _all_increments(bundle)
+                          if INC_RE.match(f).group(1) == bvol
                           and INC_RE.match(f).group(2) > bts])
 
     applied = []
     for name in ordered:
         p = os.path.join(bundle, name)
-        if not os.path.isfile(p):
+        if not _logical_exists(p):
             raise RuntimeError("增量链缺少增量归档（未下载或已删除）：%s" % name)
         dname = delta_name_for(name)
         dpath = os.path.join(bundle, dname)
         # 先执行上一版增量包的删除与类型清理（必须在本包解包前完成），再叠新包
         dinfo = None
         removed = 0
-        if os.path.exists(dpath):
+        if _logical_exists(dpath):
             dinfo = _read_delta_json(dpath)
             gone = dinfo.get("deleted_paths") or []
             if not isinstance(gone, list):
@@ -690,7 +960,7 @@ def apply_chain(bundle, base_archive, staging, chain_rec=None, inc_names=None):
             cur_types = None
             if chg:
                 inc_man_path = os.path.join(bundle, manifest_name_for(name))
-                if os.path.isfile(inc_man_path):
+                if _logical_exists(inc_man_path):
                     cur_types = _changed_type_map(inc_man_path, chg)
                 else:
                     raise RuntimeError("缺少增量清单 %s，无法安全判断目录类型变更（拒绝盲目删除目录）" % manifest_name_for(name))
@@ -814,6 +1084,30 @@ def main():
             len(inv["snapshots"]), len(inv["increments"]), len(inv["configs"]), len(inv["settings"])))
         rep["inventory"] = {k: [os.path.basename(x) for x in v] for k, v in inv.items() if v}
 
+        # 先选目标基线/可恢复项（修复 extractables 在赋值前被使用导致 NameError）
+        snaps = list(inv["snapshots"])
+        chosen_snap = None
+        if a.base:
+            bname = os.path.basename(a.base)
+            matched = [p for p in snaps if os.path.basename(p) == bname]
+            if not matched:
+                return finish(3, "指定的基线归档不在目录快照列表中：%s" % bname)
+            chosen_snap = matched[0]
+        elif snaps:
+            same_vol = [p for p in snaps if SNAP_RE.match(os.path.basename(p)).group(1) == a.vol]
+            pool = same_vol or snaps
+            chosen_snap = max(pool, key=lambda p: SNAP_RE.match(os.path.basename(p)).group(2))
+        extractables = []
+        if chosen_snap:
+            extractables.append((chosen_snap, "snap", SNAP_RE.match(os.path.basename(chosen_snap)).group(1)))
+        if inv["configs"]:
+            extractables.append((max(inv["configs"], key=_logical_mtime), "cfg", None))
+        if not extractables:
+            return finish(3, "恢复目录里没有可恢复的基线归档（snap-*.tar.zst 或 sysconfig-*.tar.zst）")
+
+        if inv["increments"] and not inv["snapshots"] and not a.no_chain:
+            return finish(3, "目录里有增量包但缺少对应的全量基线归档，无法单独还原增量")
+
         prog("checking", "校验归档完整性")
         # 只校验本次真正要用的归档（选中基线 + 同卷晚于基线的增量 + 最新配置包），不受目录里其它无关/旧归档损坏影响
         check_targets = [p for p, _k, _v in extractables]
@@ -834,30 +1128,6 @@ def main():
             return finish(0 if not bad else 3, "" if not bad else "归档损坏或哈希名不匹配")
         if bad:
             return finish(3, "归档损坏或哈希名不匹配")
-
-        # 只选 1 个目标基线：优先 --base 指定的文件名；否则选本卷时间戳最新的基线（不把所有历史基线都解包）
-        snaps = list(inv["snapshots"])
-        chosen_snap = None
-        if a.base:
-            bname = os.path.basename(a.base)
-            matched = [p for p in snaps if os.path.basename(p) == bname]
-            if not matched:
-                return finish(3, "指定的基线归档不在目录快照列表中：%s" % bname)
-            chosen_snap = matched[0]
-        elif snaps:
-            same_vol = [p for p in snaps if SNAP_RE.match(os.path.basename(p)).group(1) == a.vol]
-            pool = same_vol or snaps
-            chosen_snap = max(pool, key=lambda p: SNAP_RE.match(os.path.basename(p)).group(2))
-        extractables = []
-        if chosen_snap:
-            extractables.append((chosen_snap, "snap", SNAP_RE.match(os.path.basename(chosen_snap)).group(1)))
-        if inv["configs"]:
-            extractables.append((max(inv["configs"], key=lambda p: os.path.getmtime(p)), "cfg", None))
-        if not extractables:
-            return finish(3, "恢复目录里没有可恢复的基线归档（snap-*.tar.zst 或 sysconfig-*.tar.zst）")
-
-        if inv["increments"] and not inv["snapshots"] and not a.no_chain:
-            return finish(3, "目录里有增量包但缺少对应的全量基线归档，无法单独还原增量")
 
         prog("extracting", "解包到暂存目录")
         work = os.path.join(a.target, "@restore-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
@@ -886,8 +1156,8 @@ def main():
             inc_names = None
             if chain_rec is None:
                 bts = SNAP_RE.match(os.path.basename(p)).group(2)
-                inc_names = sorted([f for f in os.listdir(a.bundle)
-                                    if INC_RE.match(f) and INC_RE.match(f).group(1) == vol
+                inc_names = sorted([f for f in _all_increments(a.bundle)
+                                    if INC_RE.match(f).group(1) == vol
                                     and INC_RE.match(f).group(2) > bts])
             if inc_names == [] or (inc_names is None and chain_rec and not chain_rec.get("increments")):
                 applied_by_job[p] = []
@@ -916,12 +1186,12 @@ def main():
                 # 链式还原后用最后一个增量对应的最终清单验收
                 last_inc = applied[-1]["name"]
                 cand_man = os.path.join(a.bundle, manifest_name_for(last_inc))
-                if not os.path.isfile(cand_man):
+                if not _logical_exists(cand_man):
                     cr = _load_chain_rec_for(p, a.bundle)
                     lm_name = ((cr.get("last_manifest") or cr.get("base_manifest")) if cr else None)
-                    if lm_name and os.path.isfile(os.path.join(a.bundle, lm_name)):
+                    if lm_name and _logical_exists(os.path.join(a.bundle, lm_name)):
                         cand_man = os.path.join(a.bundle, lm_name)
-                man = cand_man if os.path.isfile(cand_man) else None
+                man = cand_man if _logical_exists(cand_man) else None
             else:
                 man = find_manifest(a.bundle, p)
 

@@ -20,6 +20,7 @@ LOCAL_CHAIN = os.path.join(ROOT, "state", "snap_chain_local.json")
 WORK = os.environ.get("SNAP_WORK") or os.path.join(ROOT, "state", "snapshots")
 LOCK_FILE = os.path.join(ROOT, "state", ".verify_image.lock")
 SLICE = 1 << 20
+SIDECAR_SUFFIX = ".parts.json"
 
 
 def log(m, lv="info"):
@@ -56,6 +57,32 @@ def remote_range(url, off, length, out_path=None):
     return 0
 
 
+def _slice_sha256(path, off, length):
+    with open(path, "rb") as f:
+        f.seek(int(off))
+        b = f.read(int(length))
+    return hashlib.sha256(b).hexdigest()
+
+
+def _fetch_sidecar(client, item, get_url, range_bytes, max_size=16 << 20):
+    """读取云端分片清单（很小）；校验 archive 与 sidecar 文件名一致。"""
+    name = item.get("n") or ""
+    size = int(item.get("s") or 0)
+    if size <= 0 or size > max_size:
+        raise RuntimeError("分片清单大小异常：%s（%s 字节）" % (name, size))
+    url = get_url(client, item.get("pc")) if item.get("pc") else ""
+    if not url:
+        raise RuntimeError("分片清单取不到下载地址：%s" % name)
+    raw = range_bytes(url, 0, size - 1)
+    meta = json.loads(raw.decode("utf-8"))
+    if not isinstance(meta, dict) or not isinstance(meta.get("parts"), list) or not meta.get("parts"):
+        raise RuntimeError("分片清单无法解析：%s" % name)
+    base = name[:-len(SIDECAR_SUFFIX)] if name.endswith(SIDECAR_SUFFIX) else name
+    if meta.get("archive") and meta["archive"] != base:
+        raise RuntimeError("分片清单 archive 与文件名不一致：%s" % name)
+    return meta
+
+
 def _write_out(res):
     res["ts"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     res["ts_epoch"] = time.time()
@@ -63,12 +90,15 @@ def _write_out(res):
 
 
 def verify_cloud(vol, extra_dirs=()):
-    """云端最新基线头/尾 1MB 与本地同名归档比对；本地归档优先 WORK，其次本地电脑备份目录。"""
+    """云端最新基线头/尾 1MB 与本地同名归档比对；本地归档优先 WORK，其次本地电脑备份目录。
+    基线若因 115 单文件上限被切成 .partNNN + .parts.json，则逐片核对远端大小/SHA1，
+    并对每个分片做头/尾 1MB 回读（>32 片时抽样首尾+6 个等距分片）。"""
     t0 = time.time()
     try:
         from sync_direct import Api
         from restore import SNAP_RE, _get_url, curl_range_bytes
-        ck = json.load(open(CK, encoding="utf-8"))
+        with open(CK, encoding="utf-8") as _f:
+            ck = json.load(_f)
         api = Api(ck)
         client = api.c
         parts = target_parts(cfg()["TARGET_ROOT"]) + ["系统快照", vol]
@@ -82,54 +112,36 @@ def verify_cloud(vol, extra_dirs=()):
                 return {"vol": vol, "ok": False, "err": "115 上找不到 %s 目录" % "/".join(parts),
                         "seconds": round(time.time() - t0, 1)}
             pid = nxt
-        remote = [i for i in api.items(pid) if SNAP_RE.match(i.get("n") or "")]
-        if not remote:
+        files = api.items(pid)
+        full_names = [i["n"] for i in files if SNAP_RE.match(i.get("n") or "")]
+        side_bases = []
+        for i in files:
+            n = i.get("n") or ""
+            if n.endswith(SIDECAR_SUFFIX):
+                base = n[:-len(SIDECAR_SUFFIX)]
+                if SNAP_RE.match(base):
+                    side_bases.append(base)
+        candidates = sorted(set(full_names + side_bases))
+        if not candidates:
             return {"vol": vol, "ok": False, "err": "云端没有全量基线镜像（系统快照/%s 下无基线）" % vol,
                     "seconds": round(time.time() - t0, 1)}
-        target = sorted(remote, key=lambda x: x["n"])[-1]
-        local = os.path.join(WORK, target["n"])
-        res = {"vol": vol, "file": target["n"], "ok": False}
-        if not os.path.isfile(local):
-            for d in extra_dirs:
-                cand = os.path.join(d, target["n"]) if d else ""
-                if cand and os.path.isfile(cand):
-                    local = cand
-                    break
-        if not os.path.isfile(local):
-            res["err"] = "本地没有同名基线归档，无法做字节比对（已查工作目录与本地备份目录）"
-            res["remote_size"] = int(target.get("s") or 0)
-            res["seconds"] = round(time.time() - t0, 1)
-            return res
-        res["local_file"] = local
-        h, t, size = head_tail(local)
-        res.update({"size": size, "remote_size": int(target.get("s") or -1)})
-        if int(target.get("s") or -1) not in (-1, size):
-            res["err"] = "云端大小（%s）与本地（%d）不一致" % (target.get("s"), size)
-            res["seconds"] = round(time.time() - t0, 1)
-            return res
-        url = _get_url(client, target.get("pc")) if target.get("pc") else ""
-        if not url:
-            res["err"] = "取不到下载地址"
-            res["seconds"] = round(time.time() - t0, 1)
-            return res
+        target_name = candidates[-1]
+        by_name = {i.get("n"): i for i in files if i.get("n")}
+        if target_name in set(full_names):
+            return _verify_cloud_full(vol, target_name, by_name[target_name], extra_dirs, client,
+                                      _get_url, curl_range_bytes, t0)
+        side_item = by_name.get(target_name + SIDECAR_SUFFIX)
+        if not side_item:
+            return {"vol": vol, "ok": False, "err": "云端分片基线缺少清单：%s" % target_name,
+                    "seconds": round(time.time() - t0, 1)}
         try:
-            head = curl_range_bytes(url, 0, min(SLICE, size) - 1 if size > 0 else SLICE - 1)
-            hh = hashlib.sha256(head).hexdigest()
-            if size > SLICE:
-                tail_b = curl_range_bytes(url, size - SLICE, size - 1)
-                tt = hashlib.sha256(tail_b).hexdigest()
-            else:
-                tt = hh
+            meta = _fetch_sidecar(client, side_item, _get_url, curl_range_bytes)
         except Exception as e:
-            res["err"] = "Range 回读失败：%s" % str(e)[:140]
-            res["seconds"] = round(time.time() - t0, 1)
-            return res
-        res.update({"head_ok": hh == h, "tail_ok": tt == t})
-        res["ok"] = bool(res["head_ok"] and res["tail_ok"])
-        if not res["ok"]:
-            res["err"] = "头/尾回读哈希不一致"
-        res["seconds"] = round(time.time() - t0, 1)
-        return res
+            return {"vol": vol, "file": target_name, "split": True, "ok": False,
+                    "err": "读取分片清单失败：%s" % str(e)[:140],
+                    "seconds": round(time.time() - t0, 1)}
+        return _verify_cloud_split(vol, target_name, meta, by_name, extra_dirs, client,
+                                   _get_url, curl_range_bytes, t0)
     except Blocked as e:
         try:
             set_blocked(120)
@@ -140,6 +152,157 @@ def verify_cloud(vol, extra_dirs=()):
     except Exception as e:
         return {"vol": vol, "ok": False, "err": "回读异常：%s" % str(e)[:140],
                 "seconds": round(time.time() - t0, 1)}
+
+
+def _verify_cloud_full(vol, target_name, target, extra_dirs, client, get_url, range_bytes, t0):
+    local = os.path.join(WORK, target_name)
+    res = {"vol": vol, "file": target_name, "ok": False}
+    if not os.path.isfile(local):
+        for d in extra_dirs:
+            cand = os.path.join(d, target_name) if d else ""
+            if cand and os.path.isfile(cand):
+                local = cand
+                break
+    if not os.path.isfile(local):
+        res["err"] = "本地没有同名基线归档，无法做字节比对（已查工作目录与本地备份目录）"
+        res["remote_size"] = int(target.get("s") or 0)
+        res["seconds"] = round(time.time() - t0, 1)
+        return res
+    res["local_file"] = local
+    h, t, size = head_tail(local)
+    res.update({"size": size, "remote_size": int(target.get("s") or -1)})
+    if int(target.get("s") or -1) not in (-1, size):
+        res["err"] = "云端大小（%s）与本地（%d）不一致" % (target.get("s"), size)
+        res["seconds"] = round(time.time() - t0, 1)
+        return res
+    url = get_url(client, target.get("pc")) if target.get("pc") else ""
+    if not url:
+        res["err"] = "取不到下载地址"
+        res["seconds"] = round(time.time() - t0, 1)
+        return res
+    try:
+        head = range_bytes(url, 0, min(SLICE, size) - 1 if size > 0 else SLICE - 1)
+        hh = hashlib.sha256(head).hexdigest()
+        if size > SLICE:
+            tail_b = range_bytes(url, size - SLICE, size - 1)
+            tt = hashlib.sha256(tail_b).hexdigest()
+        else:
+            tt = hh
+    except Exception as e:
+        res["err"] = "Range 回读失败：%s" % str(e)[:140]
+        res["seconds"] = round(time.time() - t0, 1)
+        return res
+    res.update({"head_ok": hh == h, "tail_ok": tt == t})
+    res["ok"] = bool(res["head_ok"] and res["tail_ok"])
+    if not res["ok"]:
+        res["err"] = "头/尾回读哈希不一致"
+    res["seconds"] = round(time.time() - t0, 1)
+    return res
+
+
+def _verify_cloud_split(vol, target_name, meta, by_name, extra_dirs, client, get_url, range_bytes, t0):
+    res = {"vol": vol, "file": target_name, "split": True, "ok": False}
+    try:
+        pmeta = sorted([p for p in (meta.get("parts") or []) if isinstance(p, dict)],
+                       key=lambda x: int(x.get("index", 0)))
+    except Exception:
+        pmeta = []
+    res["parts"] = len(pmeta)
+    if not pmeta:
+        res["err"] = "分片清单为空"
+        res["seconds"] = round(time.time() - t0, 1)
+        return res
+    local = os.path.join(WORK, target_name)
+    if not os.path.isfile(local):
+        for d in extra_dirs:
+            cand = os.path.join(d, target_name) if d else ""
+            if cand and os.path.isfile(cand):
+                local = cand
+                break
+    if not os.path.isfile(local):
+        res["err"] = "本地没有同名基线归档，无法做分片字节比对（已查工作目录与本地备份目录）"
+        res["remote_size"] = int(meta.get("size") or 0)
+        res["seconds"] = round(time.time() - t0, 1)
+        return res
+    res["local_file"] = local
+    size = os.path.getsize(local)
+    meta_size = int(meta.get("size") or -1)
+    res.update({"size": size, "remote_size": meta_size})
+    if meta_size != size:
+        res["err"] = "分片清单总大小（%s）与本地（%d）不一致" % (meta.get("size"), size)
+        res["seconds"] = round(time.time() - t0, 1)
+        return res
+    if sum(int(p.get("size") or 0) for p in pmeta) != size:
+        res["err"] = "分片清单各片大小合计与总大小不一致"
+        res["seconds"] = round(time.time() - t0, 1)
+        return res
+    part_items = []
+    bad = []
+    for p in pmeta:
+        pn = os.path.basename(str(p.get("name") or ""))
+        it = by_name.get(pn)
+        if not pn or not it:
+            bad.append("分片缺失：%s" % (pn or "?"))
+            continue
+        psz = int(p.get("size") or -1)
+        if psz < 0 or int(it.get("s") or -1) != psz:
+            bad.append("分片大小不符：%s" % pn)
+            continue
+        psha = str(p.get("sha1") or "").strip().upper()
+        rsha = str(it.get("sha") or "").strip().upper()
+        if not psha or not rsha or psha != rsha:
+            bad.append("分片 SHA1 不符：%s" % pn)
+            continue
+        part_items.append((p, it))
+    if bad:
+        res["err"] = "；".join(bad[:3])
+        res["seconds"] = round(time.time() - t0, 1)
+        return res
+    n = len(part_items)
+    if n <= 32:
+        check_idxs = list(range(n))
+    else:
+        check_idxs = sorted(set([0, n - 1] + [int(i * (n - 1) / 7.0) for i in range(1, 7)]))
+    first_head = True
+    last_tail = True
+    for idx in check_idxs:
+        p, it = part_items[idx]
+        psz = int(p["size"])
+        off = int(p["offset"])
+        pn = os.path.basename(str(p.get("name") or ""))
+        url = get_url(client, it.get("pc")) if it.get("pc") else ""
+        if not url:
+            bad.append("取不到下载地址：%s" % pn)
+            continue
+        try:
+            nbytes = min(SLICE, psz)
+            head = range_bytes(url, 0, nbytes - 1)
+            h_ok = hashlib.sha256(head).hexdigest() == _slice_sha256(local, off, nbytes)
+            if psz > SLICE:
+                tail_b = range_bytes(url, psz - SLICE, psz - 1)
+                t_ok = hashlib.sha256(tail_b).hexdigest() == _slice_sha256(local, off + psz - SLICE, SLICE)
+            else:
+                t_ok = h_ok
+            if idx == 0:
+                first_head = h_ok
+            if idx == n - 1:
+                last_tail = t_ok
+            if not h_ok or not t_ok:
+                bad.append("分片头/尾回读不一致：%s" % pn)
+        except Exception as e:
+            bad.append("分片回读失败：%s（%s）" % (pn, str(e)[:100]))
+    res["parts_checked"] = len(check_idxs)
+    res["head_ok"] = bool(first_head)
+    res["tail_ok"] = bool(last_tail)
+    res["sha1_ok"] = True
+    res["parts_ok"] = not bad
+    res["ok"] = bool(not bad and first_head and last_tail)
+    if bad:
+        res["err"] = "；".join(bad[:3])
+    elif not res["ok"]:
+        res["err"] = "分片头/尾回读哈希不一致"
+    res["seconds"] = round(time.time() - t0, 1)
+    return res
 
 
 def _verify_local_vol(vol, c):
