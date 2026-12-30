@@ -384,6 +384,7 @@ html[data-theme="light"] pre{background:#0f172a;color:#e2e8f0}
       <button class="pri" id="btnImgStart">全量打包上传</button>
       <button class="pri" id="btnImgInc" style="background:#0891b2">增量备份</button>
       <button class="sm" id="btnImgResume">续传上次</button>
+      <button class="sm" id="btnImgStop" style="color:var(--err)">停止镜像</button>
     </div>
     <div class="bar" id="imgBarWrap" style="display:none"><div id="imgBar"></div></div>
     <div id="imgInfo" class="sub" style="margin-top:8px">还没有镜像记录</div>
@@ -1416,6 +1417,15 @@ $('btnImgResume').onclick=function(){
     if(j.ok){ setTimeout(refresh,1500); pollSnapshotDone(); }
     else { b.disabled=false; b.textContent='续传上次'; }
   }).catch(function(){b.disabled=false;b.textContent='续传上次'});
+};
+$('btnImgStop').onclick=function(){
+  if(!confirm('确定停止正在运行的镜像任务？已上传的分片会保留，之后可续传。')) return;
+  var b=this; b.disabled=true; b.textContent='停止中…';
+  post('api/snapshot_image/stop',{}).then(function(j){
+    toast(j.msg, j.ok?'ok':'err');
+    b.disabled=false; b.textContent='停止镜像';
+    setTimeout(refresh,1000);
+  }).catch(function(){b.disabled=false;b.textContent='停止镜像'});
 };
 $('btnImgLocalBrowse').onclick=function(){
   var box=$('imgLocalBrowser'); var show=box.style.display==='none';

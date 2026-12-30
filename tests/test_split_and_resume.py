@@ -638,5 +638,51 @@ class ReuseFullTests(unittest.TestCase):
             got = si._find_reusable_full("1000")
         self.assertEqual(got[0], base + ".tar.zst")
 
+
+class ResetJobStateTests(unittest.TestCase):
+    """新任务必须清掉上一轮（尤其是 root 增量）残留的进度字段。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="nas2115-reset-")
+        self.tmp = self._tmp.name
+        os.makedirs(os.path.join(self.tmp, "state"))
+        os.makedirs(os.path.join(self.tmp, "logs"))
+        self._saved = {k: getattr(si, k) for k in ("STATE_DIR", "STATE", "LOGS", "_log")}
+        si.STATE_DIR = os.path.join(self.tmp, "state")
+        si.STATE = os.path.join(si.STATE_DIR, "snapshot_image.json")
+        si.LOGS = os.path.join(self.tmp, "logs")
+        si._log = lambda *a, **k: None
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(si, k, v)
+        self._tmp.cleanup()
+
+    def test_reset_clears_root_leftovers(self):
+        with open(si.STATE, "w", encoding="utf-8") as f:
+            json.dump({"vol": "root", "stage": "done", "size": 254296521, "entries": 1632908,
+                       "changed": 5786, "deleted": 64, "delta": "snap-root.delta.json.zst",
+                       "chain_sig": "root-chain", "current_file": "snap-root.delta.json.zst",
+                       "uploaded": 37530, "pct": 100.0, "speed_bps": 37530,
+                       "remote_size": 254296521, "verified": True, "finished": "old",
+                       "finished_epoch": 1.0, "parts": 3, "sidecar": "old.parts.json"}, f)
+        si._reset_job_state(vol="1000", incremental=False, stage="packing",
+                            archive="snap-1000-new.tar.zst", manifest="snap-1000-new.manifest.jsonl.zst",
+                            started=123.0, pid=4242)
+        with open(si.STATE, encoding="utf-8") as f:
+            st = json.load(f)
+        self.assertEqual(st["vol"], "1000")
+        self.assertEqual(st["stage"], "packing")
+        self.assertEqual(st["archive"], "snap-1000-new.tar.zst")
+        for k in ("size", "entries", "changed", "deleted", "uploaded", "speed_bps",
+                  "remote_size", "parts", "sha1_done", "sha1_pct"):
+            self.assertEqual(st.get(k), 0, k)
+        for k in ("delta", "chain_sig", "current_file", "finished", "finished_epoch", "sidecar"):
+            self.assertIsNone(st.get(k), k)
+        self.assertEqual(st.get("pct"), 0.0)
+        self.assertFalse(st.get("verified"))
+        self.assertFalse(st.get("uploading"))
+        self.assertFalse(st.get("hashing"))
+
 if __name__ == "__main__":
     unittest.main()

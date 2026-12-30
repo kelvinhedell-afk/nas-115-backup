@@ -123,6 +123,26 @@ def _patch_state(**kw):
     return st
 
 
+# 每个新任务开始时必须清掉的上一轮字段：快照镜像的 state 是所有卷/定时任务共用的，
+# 否则 1000 卷任务会显示 root 增量的 254MB/100% 等旧值，UI 看起来像本轮已完成。
+_JOB_CLEAR = dict(
+    size=0, changed=0, deleted=0, deleted_total=0, entries=0, delta=None, chain_sig=None,
+    current_file=None, uploaded=0, pct=0.0, speed_bps=0, remote_size=0,
+    verified=False, err=None, msg=None, waiting_for=None, finished=None, finished_epoch=None,
+    upload_started=None, upload_started_text=None, manifest_at=None, manifest_finished=None,
+    sha1_done=0, sha1_pct=0.0, sha1_part_index=0, sha1_part_count=0,
+    part_index=0, part_count=0, parts_done=0, part_pct=0.0,
+    hashing=False, uploading=False, yielded_for_root=False, resume_after=None,
+    user_stopped=False, parts=0, sidecar=None,
+)
+
+
+def _reset_job_state(**kw):
+    d = dict(_JOB_CLEAR)
+    d.update(kw)
+    return _patch_state(**d)
+
+
 def _write_pending(vol, archive, manifest, resume_after, yielded_for_root=False, reason=""):
     """跨 root 增量保留待续传记录：snapshot_image.json 是 root 与卷共用的，
     03:30 root 增量会覆盖 1000 卷的 window_over，必须单独落一份 pending 供 selfcheck C5 恢复。"""
@@ -501,7 +521,11 @@ def _pack_full(src, out_tar, out_man):
         p2 = subprocess.Popen(["zstd", "-3", "-T0", "-q", "-f", "-o", tmp_out],
                               stdin=p1.stdout, stderr=z_err)
         p1.stdout.close()
-        zrc = p2.wait()
+        # tar/zstd 是全量打包最长的阶段，必须周期性检查用户停止指令，不能等整卷打完。
+        while p2.poll() is None:
+            _check_stop()
+            time.sleep(1)
+        zrc = p2.returncode
         trc = p1.wait()
         if trc not in (0,) and trc != 1:
             t_err.seek(0)
@@ -510,6 +534,7 @@ def _pack_full(src, out_tar, out_man):
             z_err.seek(0)
             raise RuntimeError("zstd 压缩失败(rc=%s)：%s" % (zrc, z_err.read().decode("utf-8", "replace")[-300:]))
         os.replace(tmp_out, out_tar)
+        _check_stop()
     except Exception:
         if p2 and p2.poll() is None:
             p2.kill()
@@ -1525,6 +1550,9 @@ def run_full(a, c, gov):
     reused = False
     same_prev = False
     st_prev = _load_state()
+    _reset_job_state(vol=vol, incremental=False, stage="packing", snapshot=snap_name,
+                     archive=base_name, file=base_name, manifest=man_name,
+                     started=now_s, started_text=_fmt_ts(now_s), pid=os.getpid())
     if (st_prev.get("vol") == vol and st_prev.get("incremental") is False
             and st_prev.get("stage") in ("packed", "uploading", "window_over", "verify_failed")):
         ra = os.path.basename(str(st_prev.get("archive") or st_prev.get("file") or ""))
@@ -1560,10 +1588,6 @@ def run_full(a, c, gov):
                      started_text=(st_prev.get("started_text") if same_prev else None) or _fmt_ts(now_s),
                      pid=os.getpid(), uploading=False)
     else:
-        _patch_state(stage="packing", vol=vol, incremental=False, snapshot=snap_name,
-                     archive=base_name, file=base_name, manifest=man_name,
-                     verified=False, err=None, msg=None, waiting_for=None,
-                     started=now_s, started_text=_fmt_ts(now_s), pid=os.getpid(), uploading=False)
         size, entries = _pack_full(src, out, man)
         _patch_state(stage="packed", size=size, entries=entries, manifest_at=time.time(),
                      manifest_finished=_fmt_ts(), msg="打包完成，准备上传")
@@ -1704,6 +1728,10 @@ def run_incremental(a, c, gov):
     chain_sig = json.dumps(cur_chain, sort_keys=True, ensure_ascii=False, default=str)
     reused = False
     st_prev = _load_state()
+    _reset_job_state(vol=vol, incremental=True, stage="packing", snapshot="",
+                     archive=inc_name, file=inc_name, manifest=man_name, delta=delta_name,
+                     chain_sig=chain_sig, started=now_s, started_text=_fmt_ts(now_s),
+                     pid=os.getpid())
     if (st_prev.get("vol") == vol and st_prev.get("incremental") is True
             and st_prev.get("stage") in ("packed", "uploading", "window_over", "verify_failed")
             and st_prev.get("chain_sig") == chain_sig):
@@ -1728,6 +1756,8 @@ def run_incremental(a, c, gov):
                          size=isize, changed=changed_n, deleted=deleted_n, deleted_total=deleted_n,
                          entries=entries, chain_sig=chain_sig, verified=False, err=None,
                          msg="复用已打包增量产物，准备上传", waiting_for=None,
+                         started=st_prev.get("started") or now_s,
+                         started_text=st_prev.get("started_text") or _fmt_ts(now_s),
                          pid=os.getpid(), uploading=False)
         else:
             snap_name, src = _latest_snap_dir(vol)

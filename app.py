@@ -1668,6 +1668,84 @@ class Handler(BaseHTTPRequestHandler):
                 if ok:
                     msg = "镜像任务已启动（打包 → 等窗口 → 上传）"
                 return self._send(200, {"ok": ok, "msg": msg})
+            if pth == "/api/snapshot_image/stop":
+                pids = procs_running("snapshot_image.py")
+                if not pids:
+                    try:
+                        os.remove(_sp("stop_snapshot_image"))
+                    except OSError:
+                        pass
+                    return self._send(200, {"ok": True, "msg": "当前没有镜像任务在运行"})
+                marker = _sp("stop_snapshot_image")
+                try:
+                    nasutil.atomic_write_text(marker, "stop\n")
+                except Exception as e:
+                    return self._send(200, {"ok": False, "msg": "写停止标记失败：%s" % str(e)[:120]})
+                # 给任务一个优雅退出的机会（打包/哈希循环会检查停止标记）；
+                # 超过等待时间仍未退出才按精确 PID 发信号，绝不做子串匹配。
+                deadline = time.time() + 8
+                while time.time() < deadline and procs_running("snapshot_image.py"):
+                    time.sleep(0.5)
+                left = procs_running("snapshot_image.py")
+                sent = []
+                for pid in left:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                        sent.append(pid)
+                    except OSError:
+                        pass
+                if sent:
+                    deadline = time.time() + 5
+                    while time.time() < deadline and procs_running("snapshot_image.py"):
+                        time.sleep(0.5)
+                    for pid in procs_running("snapshot_image.py"):
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                    deadline = time.time() + 3
+                    while time.time() < deadline and procs_running("snapshot_image.py"):
+                        time.sleep(0.3)
+                try:
+                    os.remove(marker)
+                except OSError:
+                    pass
+                # 清理被强杀进程遗留的 .part.<pid> 临时文件
+                cleaned = []
+                snapdir = _sp("snapshots")
+                try:
+                    names = os.listdir(snapdir)
+                except OSError:
+                    names = []
+                for pid in pids:
+                    suffix = ".part.%d" % int(pid)
+                    for nm in names:
+                        if nm.endswith(suffix):
+                            try:
+                                os.remove(os.path.join(snapdir, nm))
+                                cleaned.append(nm)
+                            except OSError:
+                                pass
+                alive = procs_running("snapshot_image.py")
+                if not alive:
+                    try:
+                        st = read_json(_sp("snapshot_image.json"), {}) or {}
+                        if isinstance(st, dict):
+                            st.update({
+                                "stage": "stopped", "uploading": False, "hashing": False,
+                                "user_stopped": True, "finished": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                "finished_epoch": time.time(),
+                                "msg": "用户手动停止镜像任务", "err": None, "pid": None,
+                                "updated_epoch": time.time(),
+                            })
+                            nasutil.atomic_write_json(_sp("snapshot_image.json"), st)
+                    except Exception:
+                        pass
+                ok = not alive
+                msg = "镜像任务已停止" if ok else "已发送停止信号，但仍有镜像进程未退出（PID %s）" % ",".join(str(x) for x in alive)
+                if cleaned:
+                    msg += "，已清理临时文件 %d 个" % len(cleaned)
+                return self._send(200, {"ok": ok, "msg": msg, "cleaned": cleaned, "alive": alive})
             if pth == "/api/drill":
                 ok, msg = _launch_checked([_py(), os.path.join(ROOT, "drill.py")], "drill-runner.out",
                                           "drill.py", "恢复演练")

@@ -310,6 +310,43 @@ class ApiCase(unittest.TestCase):
         self.assertFalse(j["ok"])
         self.assertIn("777", j["msg"])
 
+    def test_snapshot_stop_no_process(self):
+        orig = webapp.procs_running
+        webapp.procs_running = lambda *names: []
+        try:
+            st, j = self.req("POST", "/api/snapshot_image/stop", {}, headers=self.auth())
+        finally:
+            webapp.procs_running = orig
+        self.assertEqual(st, 200)
+        self.assertTrue(j["ok"])
+        self.assertIn("没有镜像任务", j["msg"])
+
+    def test_snapshot_stop_cleans_marker_and_marks_state(self):
+        """停止接口：写标记 -> 进程退出后清标记、更新 state 为 stopped/user_stopped。"""
+        with open(os.path.join(self.tmp, "state", "snapshot_image.json"), "w", encoding="utf-8") as f:
+            json.dump({"stage": "uploading", "pid": 777}, f)
+        orig = webapp.procs_running
+        calls = {"n": 0}
+
+        def fake(*names):
+            calls["n"] += 1
+            return [777] if calls["n"] == 1 else []
+
+        webapp.procs_running = fake
+        try:
+            st, j = self.req("POST", "/api/snapshot_image/stop", {}, headers=self.auth())
+        finally:
+            webapp.procs_running = orig
+        self.assertEqual(st, 200)
+        self.assertTrue(j["ok"], j)
+        self.assertIn("已停止", j["msg"])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "state", "stop_snapshot_image")))
+        with open(os.path.join(self.tmp, "state", "snapshot_image.json"), encoding="utf-8") as f:
+            s = json.load(f)
+        self.assertEqual(s["stage"], "stopped")
+        self.assertTrue(s["user_stopped"])
+        self.assertIsNone(s["pid"])
+
 
 
 class ProcDetectCase(unittest.TestCase):
