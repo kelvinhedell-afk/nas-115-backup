@@ -239,6 +239,26 @@ class SnapshotUploadWebApiTests(unittest.TestCase):
         self.assertEqual(len(STORE.init_calls), 1, "续传任务失效后应重新初始化")
         self.assertEqual(list(STORE.uploads.values())[0]["key"], "oss/key/abc")
 
+    def test_speed_meter_uses_delta_after_resume_skip(self):
+        """续传已有 20GB 分片时，速度只能按新增字节计算，不能拿累计值除以总耗时。"""
+        m = si._SpeedMeter(window=1.0, alpha=0.65)
+        m.reset(20_000_000_000, now=100.0)
+        self.assertEqual(m.update(20_000_000_000, now=100.0), 0)
+        self.assertEqual(m.update(20_000_000_000 + 2_000_000, now=101.0), 2_000_000)
+        # 下一次采样走 EMA，仍保持在 2MB/s 量级而不是 20GB/s
+        self.assertEqual(m.update(20_000_000_000 + 4_000_000, now=102.0), 2_000_000)
+        # 乱序/回退的进度不应把速度清零或重置为累计值
+        self.assertEqual(m.update(20_000_000_000 + 3_000_000, now=103.0), 2_000_000)
+
+    def test_speed_meter_first_window_and_reset(self):
+        m = si._SpeedMeter(window=1.0, alpha=0.65)
+        m.reset(0, now=0.0)
+        self.assertEqual(m.update(64 << 20, now=0.5), 0, "窗口未满不应输出瞬时值")
+        self.assertEqual(m.update(64 << 20, now=1.0), 64 << 20)
+        m.reset(0, now=10.0)
+        self.assertEqual(m.update(10 << 20, now=11.0), 10 << 20,
+                         "reset 后应重新按新增字节计算")
+
 
 if __name__ == "__main__":
     unittest.main()

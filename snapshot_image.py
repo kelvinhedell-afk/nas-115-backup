@@ -822,6 +822,50 @@ def _sidecar_name(name):
     return name + ".parts.json"
 
 
+class _SpeedMeter(object):
+    """按回调差值计算上传速度（EMA 平滑）。
+
+    续传时 p115oss/Reader 第一次回调会带出已上传分片的累计字节（skip_size），
+    不能直接拿累计字节除以总耗时，否则速度/剩余时间会虚高。这里只在两次回调
+    之间按时间窗口做差分，并在续传基线处 reset。
+    """
+
+    def __init__(self, window=1.0, alpha=0.65):
+        self.window = float(window)
+        self.alpha = float(alpha)
+        self.last_t = None
+        self.last_d = None
+        self.bps = 0.0
+
+    def reset(self, done=0, now=None):
+        self.last_t = time.time() if now is None else float(now)
+        self.last_d = max(0, int(done or 0))
+        self.bps = 0.0
+
+    def update(self, done, now=None):
+        now = time.time() if now is None else float(now)
+        done = max(0, int(done or 0))
+        if self.last_d is None:
+            self.last_d = done
+            self.last_t = now
+            return int(self.bps)
+        if done < self.last_d:
+            return int(self.bps)
+        if self.last_t is None:
+            self.last_t = now
+            return int(self.bps)
+        dt = now - self.last_t
+        if dt >= self.window:
+            inst = max(0.0, (done - self.last_d) / dt)
+            if self.bps <= 0:
+                self.bps = inst
+            else:
+                self.bps = self.bps * self.alpha + inst * (1.0 - self.alpha)
+            self.last_t = now
+            self.last_d = done
+        return int(self.bps)
+
+
 class _Reader(object):
     """带限速、窗口截止看门狗与配额记账的文件读包装器（支持 p115client SupportsRead / read_range）。
     支持只读文件的一个区间（offset/length），供 >115GB 分片上传使用。"""
@@ -1075,6 +1119,7 @@ def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False,
     t0 = time.time()
     overall_off = int(overall_offset or 0)
     overall_tot = int(overall_total) if overall_total else (overall_off + size)
+    speed = _SpeedMeter()
 
     def _on_bytes(done, tot):
         local_done = max(0, min(int(done), size))
@@ -1082,9 +1127,10 @@ def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False,
         od = min(overall_off + local_done, overall_tot)
         opct = (od * 100.0 / overall_tot) if overall_tot else 0.0
         lpct = (local_done * 100.0 / local_tot) if local_tot else 0.0
+        speed_bps = speed.update(local_done)
         kw = dict(stage="uploading", uploading=True, current_file=name,
                   uploaded=od, pct=round(opct, 2),
-                  speed_bps=int(local_done / max(1.0, time.time() - t0)))
+                  speed_bps=speed_bps)
         if part_index is not None:
             kw["part_index"] = int(part_index)
             kw["part_count"] = int(part_count or 0)
@@ -1113,6 +1159,7 @@ def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False,
                          hashing=False, sha1_done=0, sha1_pct=0.0,
                          part_index=int(part_index or 0), part_count=int(part_count or 0),
                          part_pct=0.0)
+            speed.reset(0)
             _on_bytes(0, size)
             parts = []
             if rec.get("url") and rec.get("upload_id") and rec.get("callback"):
@@ -1192,9 +1239,13 @@ def upload(path, name, vol, cfgd, gov=None, deadline=None, manual=False,
             reader.seek(0)
             # 分片循环：所有 p115oss 调用均按位置传 key（url_or_key 为 positional-only）。
             skip_size = sum(int(p.get("Size") or 0) for p in parts)
+            skip_size = min(skip_size, size)
             if skip_size:
-                _on_bytes(min(skip_size, size), size)
-                reader.seek(min(skip_size, size), 0)
+                speed.reset(skip_size)
+                _on_bytes(skip_size, size)
+                reader.seek(skip_size, 0)
+            else:
+                speed.reset(0)
             sent = [0]
 
             def _rh(n):
