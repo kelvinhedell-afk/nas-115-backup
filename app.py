@@ -629,15 +629,28 @@ def progress():
             eta = p.get("eta") or ""
             if not p_run or sp <= 10240 or len(str(eta)) > 12:
                 eta = ""
+            cur = p.get("current")
+            if isinstance(cur, str):
+                cur = {"name": cur, "size": 0, "started": 0, "target": p.get("target") or ""}
+            elif isinstance(cur, dict):
+                cur = dict(cur)
+                cur.setdefault("target", p.get("target") or "")
+            else:
+                cur = {}
+            try:
+                eta_sec = int(p.get("eta_seconds") or 0) if eta else 0
+            except Exception:
+                eta_sec = 0
             return {"running": p_run, "src": p.get("src") or "",
                     "copied": p.get("files_done") or 0, "last_file": p.get("last_file") or "",
-                    "current": p.get("current"), "recent": p.get("recent") or [],
+                    "current": cur, "target": p.get("target") or "", "recent": p.get("recent") or [],
                     "error_list": p.get("error_list") or [], "dirs": p.get("dirs") or [],
                     "skipped": p.get("skipped") or 0, "aborted": bool(p.get("running")) and not live,
                     "stat": {"done": p.get("bytes_done") or 0, "total": p.get("bytes_total") or 0,
                              "percent": int(p.get("pct") or 0),
                              "speed": ("%.1f MB/s" % (sp / 1048576)) if (sp and p_run) else "",
-                             "speed_bps": sp if p_run else 0, "eta": eta, "stale": not p_run},
+                             "speed_bps": sp if p_run else 0, "eta": eta, "eta_seconds": eta_sec,
+                             "stale": not p_run},
                     "overall": {"done": p.get("bytes_done") or 0, "total": p.get("bytes_total") or 0,
                                 "percent": int(p.get("pct") or 0),
                                 "dir_index": p.get("dir_index") or 0,
@@ -1415,6 +1428,275 @@ def remote_dirs(path):
         return [], parent, "读取 115 目录失败：" + msg[:150]
 
 
+_BK_VOLS = ("root", "1000", "1001", "1002")
+_BK_SNAP_SUB = "系统快照"
+_BK_SYS_SUB = "系统备份"
+
+
+def _bk_day(s):
+    s = str(s or "").strip()
+    if not s:
+        return None, ""
+    try:
+        return datetime.datetime.strptime(s, "%Y-%m-%d").timestamp(), ""
+    except Exception:
+        return None, "日期格式应为 YYYY-MM-DD"
+
+
+def _bk_ts(it):
+    try:
+        te = float(it.get("te") or 0)
+        if te > 1000000000:
+            return te
+    except Exception:
+        pass
+    t = str(it.get("t") or "").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.datetime.strptime(t, fmt).timestamp()
+        except Exception:
+            pass
+    return 0.0
+
+
+def _bk_in_range(ts, frm, to):
+    if frm is not None and ts and ts < frm:
+        return False
+    if to is not None and ts and ts >= to + 86400:
+        return False
+    return True
+
+
+def _bk_remote_items(parts):
+    import doh
+    doh.install()
+    from sync_direct import Api
+    api = Api(COOKIES)
+    pid = 0
+    for seg in parts:
+        nxt = None
+        for it in api.items(pid):
+            if it.get("n") == seg and it.get("cid") and it.get("s") is None:
+                nxt = int(it["cid"])
+                break
+        if not nxt:
+            return api, None, []
+        pid = nxt
+    return api, pid, api.items(pid)
+
+
+def _bk_snap_parts(vol):
+    from sync_direct import target_parts
+    return target_parts(read_cfg().get("TARGET_ROOT") or "cd2:/115open/NAS备份") + [_BK_SNAP_SUB, vol]
+
+
+def _bk_sys_parts():
+    from sync_direct import target_parts
+    return target_parts(read_cfg().get("TARGET_ROOT") or "cd2:/115open/NAS备份") + [_BK_SYS_SUB]
+
+
+def _bk_snap_groups(items):
+    groups = {}
+    for it in items:
+        n = str(it.get("n") or "")
+        m = re.match(r"^snap-([A-Za-z0-9]+)-(\d{8}-\d{6})(?:\.|$)", n)
+        if not m:
+            continue
+        vol, stamp = m.group(1), m.group(2)
+        key = stamp
+        g = groups.get(key)
+        if g is None:
+            try:
+                ts = datetime.datetime.strptime(stamp, "%Y%m%d-%H%M%S").timestamp()
+            except Exception:
+                ts = 0.0
+            g = {"key": key, "stamp": stamp, "vol": vol, "files": [], "names": [],
+                 "size": 0, "ts": ts, "kind": "unknown",
+                 "date": datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") if ts else stamp}
+            groups[key] = g
+        sz = int(it.get("s") or 0)
+        g["files"].append({"name": n, "fid": it.get("fid"), "size": sz,
+                           "ts": _bk_ts(it), "t": it.get("t") or ""})
+        g["names"].append(n)
+        g["size"] += sz
+        g["ts"] = max(g["ts"], _bk_ts(it))
+        if (re.match(r"^snap-%s-%s\.tar\.zst(?:\.part\d+|\.parts\.json)?$" % (vol, stamp), n)
+                or re.match(r"^snap-%s-%s\.enc$" % (vol, stamp), n)):
+            g["kind"] = "full"
+        elif re.search(r"\.(inc\.tar\.zst|delta\.json\.zst|inc\.delta\.json\.zst)", n):
+            if g["kind"] != "full":
+                g["kind"] = "incremental"
+    return groups
+
+
+def _bk_has_name(names, target):
+    """names 里是否有 target（含分片归档 target.partNNN 也算命中）。"""
+    if not target:
+        return False
+    t = str(target)
+    for n in names or ():
+        s = str(n)
+        if s == t or s.startswith(t + ".part"):
+            return True
+    return False
+
+
+def _bk_snap_protect(g, chain):
+    cv = chain.get(g.get("vol")) if isinstance(chain, dict) else None
+    cv = cv if isinstance(cv, dict) else {}
+    base = str(cv.get("base") or "")
+    incs = cv.get("increments") or []
+    names = set(g.get("names") or [])
+    if _bk_has_name(names, base):
+        deps = [x for x in incs if isinstance(x, dict) and x.get("name")]
+        if deps:
+            return "该基线仍被 %d 个增量快照依赖，不能删除（请先依次删除最新增量）" % len(deps)
+        return ""
+    for i, x in enumerate(incs):
+        if not isinstance(x, dict):
+            continue
+        xs = [x.get("name"), x.get("manifest"), x.get("delta")]
+        if any(_bk_has_name(names, t) for t in xs if t):
+            if i != len(incs) - 1:
+                return "该增量之后还有 %d 个增量依赖它，只能从最新的增量开始删除" % (len(incs) - 1 - i)
+            return ""
+    return ""
+
+
+def _bk_sys_groups(items):
+    groups = {}
+    for it in items:
+        n = str(it.get("n") or "")
+        ts = _bk_ts(it)
+        kind = ""
+        stamp = ""
+        m = re.match(r"^sysconfig-(\d{8}-\d{6})-", n)
+        if m:
+            kind = "sysconfig"
+            stamp = m.group(1)
+            key = "sys:" + stamp
+            try:
+                ts0 = datetime.datetime.strptime(stamp, "%Y%m%d-%H%M%S").timestamp()
+            except Exception:
+                ts0 = ts
+        elif re.search(r"(?:-restore\.bin|-meta\.json|sysrestore[^/]*\.bin)$", n):
+            kind = "settings"
+            ts0 = ts
+            stamp = time.strftime("%Y%m%d-%H%M", time.localtime(ts0)) if ts0 else "unknown"
+            key = "settings:" + stamp
+        else:
+            continue
+        g = groups.get(key)
+        if g is None:
+            g = {"key": key, "stamp": stamp, "kind": kind, "files": [], "names": [],
+                 "size": 0, "ts": ts0,
+                 "date": datetime.datetime.fromtimestamp(ts0).strftime("%Y-%m-%d %H:%M:%S") if ts0 else stamp}
+            groups[key] = g
+        sz = int(it.get("s") or 0)
+        g["files"].append({"name": n, "fid": it.get("fid"), "size": sz,
+                           "ts": ts, "t": it.get("t") or ""})
+        g["names"].append(n)
+        g["size"] += sz
+        if ts:
+            g["ts"] = max(g["ts"], ts)
+    return groups
+
+
+def _bk_delete(api, fids):
+    fids = [int(x) for x in fids if str(x).isdigit()]
+    if not fids:
+        return False, "没有可删除的云端文件"
+    try:
+        r = api.c.fs_delete(fids)
+    except Exception as e:
+        msg = str(e)
+        if "405" in msg or "风控" in msg or "Blocked" in type(e).__name__:
+            return False, "115 接口触发风控限制，请稍后再试"
+        return False, "删除失败：%s" % msg[:160]
+    if isinstance(r, dict) and r.get("state") is False:
+        return False, "115 拒绝删除：%s" % str(r.get("msg") or r.get("error") or r)[:160]
+    return True, ""
+
+
+def _bk_snap_after_delete(vol, deleted_names):
+    p = _sp("snap_chain.json")
+    chain = read_json(p, {}) or {}
+    if not isinstance(chain, dict):
+        return
+    cv = chain.get(vol)
+    if not isinstance(cv, dict):
+        return
+    base = str(cv.get("base") or "")
+    incs = [x for x in (cv.get("increments") or []) if isinstance(x, dict)]
+    if _bk_has_name(deleted_names, base):
+        if not incs:
+            chain.pop(vol, None)
+            try:
+                nasutil.atomic_write_json(p, chain)
+            except Exception:
+                pass
+            pend = read_json(_sp("image_resume_pending.json"), None)
+            if isinstance(pend, dict) and str(pend.get("vol")) == str(vol) and _bk_has_name(deleted_names, pend.get("archive")):
+                try:
+                    os.remove(_sp("image_resume_pending.json"))
+                except OSError:
+                    pass
+        return
+    kept = [x for x in incs
+            if not any(_bk_has_name(deleted_names, t)
+                       for t in (x.get("name"), x.get("manifest"), x.get("delta")) if t)]
+    if len(kept) != len(incs):
+        cv["increments"] = kept
+        if kept:
+            cv["last_manifest"] = kept[-1].get("manifest") or cv.get("last_manifest") or ""
+        else:
+            cv["last_manifest"] = cv.get("base_manifest") or ""
+        chain[vol] = cv
+        try:
+            nasutil.atomic_write_json(p, chain)
+        except Exception:
+            pass
+    pend = read_json(_sp("image_resume_pending.json"), None)
+    if isinstance(pend, dict) and str(pend.get("vol")) == str(vol) and _bk_has_name(deleted_names, pend.get("archive")):
+        try:
+            os.remove(_sp("image_resume_pending.json"))
+        except OSError:
+            pass
+
+
+def _bk_sys_after_delete(deleted_names):
+    p = _sp("system_backup.json")
+    d = read_json(p, None)
+    if not isinstance(d, dict):
+        return
+    arts = d.get("artifacts")
+    if isinstance(arts, list):
+        kept = [a for a in arts if not (isinstance(a, dict) and a.get("name") in deleted_names)]
+        if len(kept) != len(arts):
+            d["artifacts"] = kept
+            if not kept:
+                d["ok"] = False
+                d["note"] = "云端备份文件已删除，等待下一次备份"
+            try:
+                nasutil.atomic_write_json(p, d, indent=1)
+            except Exception:
+                pass
+
+
+def _bk_running_block(kind):
+    if kind == "snapshot":
+        if procs_running("snapshot_image.py"):
+            return "镜像任务正在运行，暂时不能删除云端快照"
+        if procs_running("verify_image.py"):
+            return "云端镜像回读校验正在运行，暂时不能删除云端快照"
+    else:
+        if procs_running("backup_system.py"):
+            return "系统配置备份正在运行，暂时不能删除云端备份"
+        if procs_running("verify_system.py"):
+            return "系统配置回读校验正在运行，暂时不能删除云端备份"
+    return ""
+
+
 def _probe_local():
     """只读本地状态速览（不访问云端、不修改文件）。"""
     lines = []
@@ -1635,6 +1917,72 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     items = []
                 return self._send(200, {"items": items})
+            if u.path == "/api/live":
+                return self._send(200, {"ok": True, "ts": time.time(),
+                                        "running": bool(syncing()), "progress": progress(),
+                                        "snapshot_image": read_json(_sp("snapshot_image.json"), None),
+                                        "snapshot_local": read_json(_sp("snapshot_local.json"), None),
+                                        "system_live": read_json(_sp("system_backup_progress.json"), None),
+                                        "snapshot_running": snapshot_running(),
+                                        "sysbak_running": sysbak_running(),
+                                        "verify_running": verify_running(),
+                                        "restore_running": restore_running(),
+                                        "restore_progress": read_json(_sp("restore_progress.json"), None),
+                                        "blocked_left": blocked_left()})
+            if u.path == "/api/backups/snapshot":
+                vol = (q.get("vol") or ["root"])[0]
+                if vol not in _BK_VOLS:
+                    return self._send(400, {"ok": False, "msg": "卷名不合法"})
+                frm, e1 = _bk_day((q.get("from") or [""])[0])
+                to, e2 = _bk_day((q.get("to") or [""])[0])
+                if e1 or e2:
+                    return self._send(400, {"ok": False, "msg": e1 or e2})
+                if frm is not None and to is not None and frm > to:
+                    return self._send(400, {"ok": False, "msg": "开始日期不能晚于结束日期"})
+                try:
+                    api, pid, items = _bk_remote_items(_bk_snap_parts(vol))
+                    chain = read_json(_sp("snap_chain.json"), {}) or {}
+                    run_block = _bk_running_block("snapshot")
+                    groups = []
+                    for g in sorted(_bk_snap_groups(items).values(), key=lambda x: x["ts"], reverse=True):
+                        if not _bk_in_range(g["ts"], frm, to):
+                            continue
+                        g["block_reason"] = _bk_snap_protect(g, chain) or run_block
+                        g["file_count"] = len(g["files"])
+                        groups.append(g)
+                    return self._send(200, {"ok": True, "vol": vol, "groups": groups,
+                                            "total": len(groups), "msg": "" if pid is not None else "云端还没有该卷的快照"})
+                except Exception as e:
+                    msg = str(e)
+                    if "405" in msg or "风控" in msg or "Blocked" in type(e).__name__:
+                        msg = "115 接口触发风控限制，请稍后再试"
+                    return self._send(200, {"ok": False, "vol": vol, "groups": [],
+                                            "msg": "查询失败：%s" % msg[:150]})
+            if u.path == "/api/backups/system":
+                frm, e1 = _bk_day((q.get("from") or [""])[0])
+                to, e2 = _bk_day((q.get("to") or [""])[0])
+                if e1 or e2:
+                    return self._send(400, {"ok": False, "msg": e1 or e2})
+                if frm is not None and to is not None and frm > to:
+                    return self._send(400, {"ok": False, "msg": "开始日期不能晚于结束日期"})
+                try:
+                    api, pid, items = _bk_remote_items(_bk_sys_parts())
+                    run_block = _bk_running_block("system")
+                    groups = []
+                    for g in sorted(_bk_sys_groups(items).values(), key=lambda x: x["ts"], reverse=True):
+                        if not _bk_in_range(g["ts"], frm, to):
+                            continue
+                        g["block_reason"] = run_block
+                        g["file_count"] = len(g["files"])
+                        groups.append(g)
+                    return self._send(200, {"ok": True, "groups": groups,
+                                            "total": len(groups), "msg": "" if pid is not None else "云端还没有系统备份"})
+                except Exception as e:
+                    msg = str(e)
+                    if "405" in msg or "风控" in msg or "Blocked" in type(e).__name__:
+                        msg = "115 接口触发风控限制，请稍后再试"
+                    return self._send(200, {"ok": False, "groups": [],
+                                            "msg": "查询失败：%s" % msg[:150]})
             if u.path == "/api/restore/remote":
                 vol = (q.get("vol") or ["root"])[0]
                 if vol not in ("root", "1000", "1001", "1002"):
@@ -1997,6 +2345,83 @@ class Handler(BaseHTTPRequestHandler):
                 ok, msg = _launch_checked([_py(), os.path.join(ROOT, "backup_system.py")], "system-runner.out",
                                           "backup_system.py", "系统备份")
                 return self._send(200, {"ok": ok, "msg": ("系统备份已启动（后台运行，约 1-2 分钟）" if ok else msg)})
+            if pth == "/api/backups/snapshot/delete":
+                vol = str(data.get("vol") or "").strip()
+                key = str(data.get("key") or "").strip()
+                if vol not in _BK_VOLS:
+                    return self._send(400, {"ok": False, "msg": "卷名不合法"})
+                if not re.match(r"^\d{8}-\d{6}$", key):
+                    return self._send(400, {"ok": False, "msg": "快照标识不合法"})
+                if data.get("confirm") is not True:
+                    return self._send(400, {"ok": False, "msg": "删除云端快照必须显式确认 confirm=true，未执行任何删除"})
+                rb = _bk_running_block("snapshot")
+                if rb:
+                    return self._send(200, {"ok": False, "msg": rb})
+                try:
+                    api, pid, items = _bk_remote_items(_bk_snap_parts(vol))
+                    g = _bk_snap_groups(items).get(key)
+                    if not g:
+                        return self._send(200, {"ok": False, "msg": "云端找不到该快照（可能已被删除）"})
+                    chain = read_json(_sp("snap_chain.json"), {}) or {}
+                    br = _bk_snap_protect(g, chain)
+                    if br:
+                        return self._send(200, {"ok": False, "msg": br, "block_reason": br})
+                    ok, msg = _bk_delete(api, [f.get("fid") for f in g["files"]])
+                    if not ok:
+                        return self._send(200, {"ok": False, "msg": msg})
+                    try:
+                        _a2, _p2, left = _bk_remote_items(_bk_snap_parts(vol))
+                        left_names = {str(it.get("n") or "") for it in left}
+                    except Exception:
+                        left_names = set()
+                    remain = [n for n in g["names"] if n in left_names]
+                    if remain:
+                        return self._send(200, {"ok": False, "remain": remain,
+                                                "msg": "删除接口返回成功，但云端仍能查到 %d 个文件，请稍后重试" % len(remain)})
+                    _bk_snap_after_delete(vol, set(g["names"]))
+                    return self._send(200, {"ok": True, "deleted": g["names"],
+                                            "msg": "已删除 %s 快照 %s（%d 个文件，%.2f GB）" % (
+                                                vol, g.get("date") or key, len(g["names"]), g["size"] / 1073741824.0)})
+                except Exception as e:
+                    msg = str(e)
+                    if "405" in msg or "风控" in msg or "Blocked" in type(e).__name__:
+                        msg = "115 接口触发风控限制，请稍后再试"
+                    return self._send(200, {"ok": False, "msg": "删除失败：%s" % msg[:160]})
+            if pth == "/api/backups/system/delete":
+                key = str(data.get("key") or "").strip()
+                if not re.match(r"^(sys:\d{8}-\d{6}|settings:(?:\d{8}-\d{4}|unknown))$", key):
+                    return self._send(400, {"ok": False, "msg": "备份标识不合法"})
+                if data.get("confirm") is not True:
+                    return self._send(400, {"ok": False, "msg": "删除云端系统备份必须显式确认 confirm=true，未执行任何删除"})
+                rb = _bk_running_block("system")
+                if rb:
+                    return self._send(200, {"ok": False, "msg": rb})
+                try:
+                    api, pid, items = _bk_remote_items(_bk_sys_parts())
+                    g = _bk_sys_groups(items).get(key)
+                    if not g:
+                        return self._send(200, {"ok": False, "msg": "云端找不到该备份（可能已被删除）"})
+                    ok, msg = _bk_delete(api, [f.get("fid") for f in g["files"]])
+                    if not ok:
+                        return self._send(200, {"ok": False, "msg": msg})
+                    try:
+                        _a2, _p2, left = _bk_remote_items(_bk_sys_parts())
+                        left_names = {str(it.get("n") or "") for it in left}
+                    except Exception:
+                        left_names = set()
+                    remain = [n for n in g["names"] if n in left_names]
+                    if remain:
+                        return self._send(200, {"ok": False, "remain": remain,
+                                                "msg": "删除接口返回成功，但云端仍能查到 %d 个文件，请稍后重试" % len(remain)})
+                    _bk_sys_after_delete(set(g["names"]))
+                    return self._send(200, {"ok": True, "deleted": g["names"],
+                                            "msg": "已删除系统备份 %s（%d 个文件，%.2f MB）" % (
+                                                g.get("date") or key, len(g["names"]), g["size"] / 1048576.0)})
+                except Exception as e:
+                    msg = str(e)
+                    if "405" in msg or "风控" in msg or "Blocked" in type(e).__name__:
+                        msg = "115 接口触发风控限制，请稍后再试"
+                    return self._send(200, {"ok": False, "msg": "删除失败：%s" % msg[:160]})
             if pth == "/api/unblock":
                 try:
                     os.remove(BLOCKF)

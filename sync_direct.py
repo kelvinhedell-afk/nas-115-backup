@@ -485,6 +485,7 @@ class Sync:
             "errors": 0, "skipped": 0, "nonreg_skipped": 0, "uploaded": 0,
             "current": "准备中…", "phase": "scan", "reason": "", "error_list": [],
             "speed": 0.0, "sources": {}, "elapsed": 0,
+            "eta": "", "eta_seconds": 0, "target": "",
         }
         self._save_lock = threading.Lock()
         self._hc_path = _spath("local_hashes.json")
@@ -855,6 +856,14 @@ def main():
             inst = (bn - samples[0][1]) / dt if dt > 0.2 else 0.0
             ema = inst if ema <= 0 else (0.65 * ema + 0.35 * inst)
             s.stat["speed"] = max(0.0, ema)
+            rem = float(s.stat.get("bytes_total") or 0) - float(s.stat.get("bytes_done") or 0)
+            if ema > 10240 and rem > 0:
+                es = int(rem / ema)
+                s.stat["eta_seconds"] = es
+                s.stat["eta"] = "%02d:%02d:%02d" % (es // 3600, (es % 3600) // 60, es % 60)
+            else:
+                s.stat["eta_seconds"] = 0
+                s.stat["eta"] = ""
             try:
                 s.save()
             except Exception:
@@ -1026,7 +1035,10 @@ def main():
 
                     ent = rmap.get(fname)
                     rel_show = (src_bn + ("/" + sub if sub else "") + "/" + fname)
-                    s.stat["current"] = rel_show
+                    tgt_show = "/".join(root_parts + [rel_show])
+                    s.stat["current"] = {"name": rel_show, "size": size,
+                                          "started": time.time(), "target": tgt_show}
+                    s.stat["target"] = tgt_show
                     try:
                         if s.should_skip_upload(full, size, mtime_ns, fname, cid, ent):
                             s.stat["skipped"] += 1

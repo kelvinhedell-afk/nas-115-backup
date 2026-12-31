@@ -131,7 +131,7 @@ curl $A "$H/api/alerts?n=20"             # 最近告警（等级、是否已推�
 
 ```
 <安装目录或 /var/apps/nas2-115/target/app>
-├── app.py            WebUI 后端（HTTP :8899，42 个接口）
+├── app.py            WebUI 后端（HTTP :8899，49 个接口）
 ├── ui.html           单页前端（无构建、无外部 CDN）
 ├── sync_direct.py    主同步：直接调 115 网页版接口上传
 ├── compare.py        核对本地 vs 云端

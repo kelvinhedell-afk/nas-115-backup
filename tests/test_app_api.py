@@ -347,6 +347,164 @@ class ApiCase(unittest.TestCase):
         self.assertTrue(s["user_stopped"])
         self.assertIsNone(s["pid"])
 
+    # ---------- 云端备份列表 / 删除 / 实时进度 ----------
+    def test_snapshot_remote_list_and_delete_chain(self):
+        import datetime as _dt
+        te = _dt.datetime(2026, 12, 31, 3, 30).timestamp()
+        names = [
+            "snap-1000-20261230-151208.tar.zst.part001",
+            "snap-1000-20261230-151208.tar.zst.part002",
+            "snap-1000-20261230-151208.tar.zst.parts.json",
+            "snap-1000-20261230-151208.manifest.jsonl.zst",
+            "snap-1000-20261230-033002.inc.tar.zst",
+            "snap-1000-20261230-033002.manifest.jsonl.zst",
+            "snap-1000-20261230-033002.delta.json.zst",
+            "snap-1000-20261231-033002.inc.tar.zst",
+            "snap-1000-20261231-033002.manifest.jsonl.zst",
+            "snap-1000-20261231-033002.delta.json.zst",
+        ]
+        items = [{"n": n, "fid": 1000 + i, "s": 10 + i, "te": te, "t": "2026-12-31 03:30:00"}
+                 for i, n in enumerate(names)]
+        chain = {"1000": {
+            "base": "snap-1000-20261230-151208.tar.zst", "base_manifest": names[3],
+            "increments": [
+                {"name": names[4], "manifest": names[5], "delta": names[6]},
+                {"name": names[7], "manifest": names[8], "delta": names[9]},
+            ],
+            "last_manifest": names[8],
+        }}
+        with open(os.path.join(self.tmp, "state", "snap_chain.json"), "w", encoding="utf-8") as f:
+            json.dump(chain, f)
+
+        class FakeC:
+            def fs_delete(self, fids):
+                fids = set(int(x) for x in fids)
+                items[:] = [it for it in items if int(it["fid"]) not in fids]
+                return {"state": True}
+
+        class FakeApi:
+            c = FakeC()
+
+        orig_remote, orig_procs = webapp._bk_remote_items, webapp.procs_running
+        webapp._bk_remote_items = lambda parts: (FakeApi(), 1, list(items))
+        webapp.procs_running = lambda *names_: []
+        try:
+            st, j = self.req("GET", "/api/backups/snapshot?vol=1000&from=2026-12-01&to=2026-12-31",
+                             headers=self.auth())
+            self.assertEqual(st, 200, j)
+            self.assertTrue(j["ok"], j)
+            self.assertEqual(len(j["groups"]), 3)
+            by_key = {g["key"]: g for g in j["groups"]}
+            self.assertEqual(by_key["20261230-151208"]["kind"], "full")
+            self.assertEqual(by_key["20261231-033002"]["kind"], "incremental")
+            self.assertTrue(by_key["20261230-151208"]["block_reason"], "有增量依赖的基线必须禁止删除")
+            self.assertFalse(by_key["20261231-033002"]["block_reason"])
+            self.assertTrue(by_key["20261230-033002"]["block_reason"], "旧增量必须等最新增量删完")
+
+            # 删除最新增量：允许，且本地链同步更新
+            st, j = self.req("POST", "/api/backups/snapshot/delete",
+                             {"vol": "1000", "key": "20261231-033002", "confirm": True},
+                             headers=self.auth())
+            self.assertEqual(st, 200, j)
+            self.assertTrue(j["ok"], j)
+            self.assertEqual(len(j["deleted"]), 3)
+            with open(os.path.join(self.tmp, "state", "snap_chain.json"), encoding="utf-8") as f:
+                ch = json.load(f)["1000"]
+            self.assertEqual(len(ch["increments"]), 1)
+            self.assertEqual(ch["last_manifest"], names[5])
+
+            # 删除剩下的增量后，基线才允许删除
+            st, j = self.req("POST", "/api/backups/snapshot/delete",
+                             {"vol": "1000", "key": "20261230-033002", "confirm": True},
+                             headers=self.auth())
+            self.assertTrue(j["ok"], j)
+            st, j = self.req("POST", "/api/backups/snapshot/delete",
+                             {"vol": "1000", "key": "20261230-151208", "confirm": True},
+                             headers=self.auth())
+            self.assertTrue(j["ok"], j)
+            with open(os.path.join(self.tmp, "state", "snap_chain.json"), encoding="utf-8") as f:
+                ch = json.load(f)
+            self.assertNotIn("1000", ch)
+
+            # 缺少 confirm 必须拒绝
+            st, j = self.req("POST", "/api/backups/snapshot/delete",
+                             {"vol": "1000", "key": "20261230-033002"},
+                             headers=self.auth())
+            self.assertEqual(st, 400)
+            self.assertFalse(j["ok"])
+        finally:
+            webapp._bk_remote_items, webapp.procs_running = orig_remote, orig_procs
+
+    def test_system_remote_list_and_delete_removes_state_artifacts(self):
+        import datetime as _dt
+        te = _dt.datetime(2026, 12, 31, 3, 25).timestamp()
+        names = [
+            "sysconfig-20261231-032545-9c7c48b6940b.tar.zst",
+            "sysconfig-20261231-032545-9c7c48b6940b.tar.zst.manifest.jsonl.zst",
+            "19e4c7bb27bb-restore.bin",
+            "19e4c7bb27bb-meta.json",
+        ]
+        items = [{"n": n, "fid": 2000 + i, "s": 100 + i, "te": te, "t": "2026-12-31 03:25:45"}
+                 for i, n in enumerate(names)]
+        with open(os.path.join(self.tmp, "state", "system_backup.json"), "w", encoding="utf-8") as f:
+            json.dump({"ts": "2026-12-31 03:25:45", "ok": True, "artifacts": [
+                {"name": n, "size": 100, "verified": True, "pickcode": "x"} for n in names
+            ]}, f)
+
+        class FakeC:
+            def fs_delete(self, fids):
+                fids = set(int(x) for x in fids)
+                items[:] = [it for it in items if int(it["fid"]) not in fids]
+                return {"state": True}
+
+        class FakeApi:
+            c = FakeC()
+
+        orig_remote, orig_procs = webapp._bk_remote_items, webapp.procs_running
+        webapp._bk_remote_items = lambda parts: (FakeApi(), 1, list(items))
+        webapp.procs_running = lambda *names_: []
+        try:
+            st, j = self.req("GET", "/api/backups/system?from=2026-12-31&to=2026-12-31",
+                             headers=self.auth())
+            self.assertEqual(st, 200, j)
+            self.assertTrue(j["ok"], j)
+            self.assertEqual(len(j["groups"]), 2)
+            keys = {g["key"] for g in j["groups"]}
+            self.assertIn("sys:20261231-032545", keys)
+            self.assertIn("settings:20261231-0325", keys)
+
+            st, j = self.req("POST", "/api/backups/system/delete",
+                             {"key": "settings:20261231-0325", "confirm": True},
+                             headers=self.auth())
+            self.assertEqual(st, 200, j)
+            self.assertTrue(j["ok"], j)
+            self.assertEqual(len(j["deleted"]), 2)
+            with open(os.path.join(self.tmp, "state", "system_backup.json"), encoding="utf-8") as f:
+                stt = json.load(f)
+            self.assertEqual([a["name"] for a in stt["artifacts"]], names[:2])
+        finally:
+            webapp._bk_remote_items, webapp.procs_running = orig_remote, orig_procs
+
+    def test_live_endpoint_reports_upload_file_and_eta(self):
+        with open(os.path.join(self.tmp, "state", "snapshot_image.json"), "w", encoding="utf-8") as f:
+            json.dump({"vol": "1000", "stage": "uploading", "size": 1000, "uploaded": 400,
+                       "pct": 40.0, "speed_bps": 100, "current_file": "x.tar.zst.part001",
+                       "part_index": 1, "part_count": 12}, f)
+        with open(os.path.join(self.tmp, "state", "system_backup_progress.json"), "w", encoding="utf-8") as f:
+            json.dump({"stage": "uploading", "current_file": "a.tar.zst", "target": "/NAS备份/系统备份/a.tar.zst",
+                       "uploaded": 10, "total": 20, "pct": 50.0, "speed_bps": 5,
+                       "eta": "00:00:02", "eta_seconds": 2}, f)
+        orig_procs = webapp.procs_running
+        webapp.procs_running = lambda *names_: []
+        try:
+            st, j = self.req("GET", "/api/live", headers=self.auth())
+            self.assertEqual(st, 200, j)
+            self.assertEqual(j["snapshot_image"]["current_file"], "x.tar.zst.part001")
+            self.assertEqual(j["system_live"]["current_file"], "a.tar.zst")
+            self.assertEqual(j["system_live"]["eta"], "00:00:02")
+        finally:
+            webapp.procs_running = orig_procs
+
 
 
 class ProcDetectCase(unittest.TestCase):

@@ -269,6 +269,87 @@ for (const c of alertCases) {
   }
 }
 
-console.log("\n合计：断言 " + (cases.length - defects + liveCases.length + alertCases.length) + " 条，其中失败 " +
-            (failed + liveFailed + alertFailed) + " 条；已知缺陷用例 " + defects + " 条");
-process.exit(failed + liveFailed + alertFailed ? 1 : 0);
+// ---- 运行中心「现在在做什么」与备份时间显示 ----
+const centerCode = ["esc", "fmtBytes", "fmtDur", "fmtHMS", "fmtDateYMD", "cronWhen",
+                    "_imgTarget", "renderCenter", "_bkPretty"].map(extractFunction).join("\n");
+
+function makeCenterEnv(S) {
+  const els = {};
+  const $ = (id) => (els[id] ||= { innerHTML: "", textContent: "", value: "", style: {} });
+  const api = new Function("$", "S", centerCode +
+    "\nreturn {renderCenter, fmtHMS, fmtDateYMD, _imgTarget, _bkPretty};")($, S);
+  return { $, api, els };
+}
+
+const centerCases = [
+  {
+    name: "主同步：显示正在传的文件名、目标路径与 hh:mm:ss 剩余时间",
+    S: { running: true, cfg: { TARGET_ROOT: "NAS备份" }, cron: null,
+         progress: { src: "/vol1/1000/Photos",
+                     current: { name: "Photos/a.jpg", size: 2048, target: "NAS备份/Photos/a.jpg" },
+                     stat: { percent: 12, speed: "1.2 MB/s", eta_seconds: 62 } } },
+    expect: { html: ["Photos/a.jpg", "115:NAS备份/Photos/a.jpg", "00:01:02", "12%"] },
+  },
+  {
+    name: "快照镜像：显示分片文件、115 目标、百分比与剩余时间",
+    S: { running: false, cfg: { TARGET_ROOT: "NAS备份" }, cron: null,
+         snapshot_image: { vol: "1000", stage: "uploading", size: 1073741824, uploaded: 107374182,
+                           pct: 10, speed_bps: 1048576, current_file: "x.tar.zst.part001",
+                           part_index: 1, part_count: 12, eta_seconds: 900 } },
+    expect: { html: ["x.tar.zst.part001", "分片 1/12", "115:/NAS备份/系统快照/1000/x.tar.zst.part001",
+                     "10.00%", "00:15:00"] },
+  },
+  {
+    name: "系统配置备份：读取实时进度显示文件名、目标、已传/总量与剩余时间",
+    S: { running: false, cfg: { TARGET_ROOT: "NAS备份" }, cron: null, sysbak_running: [],
+         system_live: { stage: "uploading", ts: Math.floor(Date.now() / 1000),
+                        current_file: "sysconfig-x.tar.zst", target: "/NAS备份/系统备份/sysconfig-x.tar.zst",
+                        uploaded: 1048576, total: 2097152, pct: 50, speed_bps: 1048576,
+                        eta: "00:00:05", eta_seconds: 5 } },
+    expect: { html: ["sysconfig-x.tar.zst", "/NAS备份/系统备份/sysconfig-x.tar.zst", "50.0%", "00:00:05"] },
+  },
+  {
+    name: "没有任务时不编造进度",
+    S: { running: false, cfg: { TARGET_ROOT: "NAS备份" }, cron: null },
+    expect: { html: ["当前没有后台任务"] },
+    expectNot: { html: ["正在传", "预计剩余"] },
+  },
+];
+
+let centerFailed = 0;
+for (const c of centerCases) {
+  const { api, els } = makeCenterEnv(c.S);
+  api.renderCenter(c.S);
+  const html = els.nowDoing.innerHTML || "";
+  const ok = Object.entries(c.expect || {}).every(([k, subs]) => subs.every((s) => html.includes(s))) &&
+             Object.entries(c.expectNot || {}).every(([k, subs]) => subs.every((s) => !html.includes(s)));
+  console.log((ok ? "PASS          " : "FAIL          ") + c.name);
+  if (!ok) {
+    centerFailed++;
+    console.log("   期望：" + JSON.stringify(c.expect));
+    if (c.expectNot) console.log("   不应出现：" + JSON.stringify(c.expectNot));
+    console.log("   html=" + JSON.stringify(html.slice(0, 400)));
+  }
+}
+
+const fmtEnv = makeCenterEnv({ cfg: { TARGET_ROOT: "NAS备份" } });
+const fmtChecks = [
+  ["fmtHMS(90061) 小时不截断", fmtEnv.api.fmtHMS(90061) === "25:01:01", fmtEnv.api.fmtHMS(90061)],
+  ["fmtDateYMD 本地日期", fmtEnv.api.fmtDateYMD(new Date(2026, 11, 31)) === "2026-12-31",
+   fmtEnv.api.fmtDateYMD(new Date(2026, 11, 31))],
+  ["_bkPretty 快照时间", fmtEnv.api._bkPretty({ stamp: "20261231-033002" }) === "2026-12-31 03:30:02",
+   fmtEnv.api._bkPretty({ stamp: "20261231-033002" })],
+  ["_bkPretty 设置时间", fmtEnv.api._bkPretty({ stamp: "20261231-0325" }) === "2026-12-31 03:25",
+   fmtEnv.api._bkPretty({ stamp: "20261231-0325" })],
+];
+let fmtFailed = 0;
+for (const [name, ok, got] of fmtChecks) {
+  console.log((ok ? "PASS          " : "FAIL          ") + name);
+  if (!ok) { fmtFailed++; console.log("   实际=" + JSON.stringify(got)); }
+}
+
+console.log("\n合计：断言 " + (cases.length - defects + liveCases.length + alertCases.length +
+            centerCases.length + fmtChecks.length) + " 条，其中失败 " +
+            (failed + liveFailed + alertFailed + centerFailed + fmtFailed) +
+            " 条；已知缺陷用例 " + defects + " 条");
+process.exit(failed + liveFailed + alertFailed + centerFailed + fmtFailed ? 1 : 0);

@@ -31,6 +31,7 @@ def _act(action, msg='', lv='info'):
 
 
 STATE = os.path.join(ROOT, "state", "system_backup.json")
+LIVE = os.path.join(ROOT, "state", "system_backup_progress.json")
 WORK = os.path.join(ROOT, "state", "sysbak")
 SUB = "系统备份"
 SNAP_ROOT = "/vol1/@snapshot/root"
@@ -66,6 +67,41 @@ def log(msg):
             f.write(line + "\n")
     except Exception:
         pass
+
+
+def _fmt_eta(sec):
+    try:
+        sec = int(sec)
+    except Exception:
+        return ""
+    if sec <= 0:
+        return ""
+    return "%02d:%02d:%02d" % (sec // 3600, (sec % 3600) // 60, sec % 60)
+
+
+def _live_write(d):
+    d["ts"] = time.time()
+    try:
+        os.makedirs(os.path.dirname(LIVE), exist_ok=True)
+        nasutil.atomic_write_json(LIVE, d, indent=1)
+    except Exception:
+        pass
+
+
+def _upload_with_progress(client, path, pid, name, cb):
+    """优先用 p115oss.upload_file（支持逐字节 reporthook），不可用时退回 P115Client。"""
+    try:
+        from p115oss import upload_file as _up
+        uid = getattr(client, "user_id", 0) or 0
+        ukey = getattr(client, "user_key", "") or ""
+        if callable(ukey):
+            ukey = ukey() or ""
+        if uid and ukey:
+            return _up(path, pid=pid, filename=name, user_id=uid, user_key=ukey,
+                       reporthook=cb)
+    except Exception:
+        pass
+    return client.upload_file(path, pid=pid, filename=name)
 
 
 SLICE = 1 << 20
@@ -243,8 +279,8 @@ def ensure_dir(api, parts):
     return pid
 
 
-def upload_and_verify(api, client, path, name, pid):
-    r = client.upload_file(path, pid=pid, filename=name)
+def upload_and_verify(api, client, path, name, pid, on_bytes=None):
+    r = _upload_with_progress(client, path, pid, name, on_bytes)
     ok = bool((r or {}).get("state"))
     size = os.path.getsize(path)
     local_sha1 = sha1_file(path)
@@ -326,10 +362,16 @@ def _work():
         return 2
     c = cfg()
     base = target_parts(c["TARGET_ROOT"]) + [SUB]
+    target_show = "/" + "/".join(base)
     api = Api(CK)
     client = api.c
     snap = latest_snapshot()
     log("最新快照: %s" % snap)
+
+    _live_write({"stage": "building", "msg": "正在打包系统配置归档…", "current_file": "",
+                 "target": target_show, "uploaded": 0, "total": 0, "pct": 0,
+                 "speed_bps": 0, "eta": "", "eta_seconds": 0,
+                 "file_index": 0, "file_count": 0})
 
     pid = ensure_dir(api, base)
     artifacts = []
@@ -340,20 +382,79 @@ def _work():
     log('归档完成: %s (%.1f MB) sha256=%s' % (os.path.basename(archive), os.path.getsize(archive) / 1048576.0, digest[:12]))
 
     archive_name = os.path.basename(archive)
+    settings = collect_settings(snap)
+    plan = [(archive, archive_name), (man, os.path.basename(man))]
+    for name, fp in settings:
+        plan.append((fp, '%s-%s' % (sha256_file(fp)[:12], name)))
+    total = sum(os.path.getsize(fp) for fp, _n in plan)
+    done = [0]
+    nfiles = len(plan)
+    idx = [0]
+
+    def _up_one(fp, name):
+        idx[0] += 1
+        fsize = os.path.getsize(fp)
+        t0 = time.time()
+        last = [0.0]
+        base_done = done[0]
+
+        def cb(n):
+            now = time.time()
+            if now - last[0] < 0.4 and n < fsize:
+                return
+            last[0] = now
+            el = max(0.001, now - t0)
+            sp = n / el if n else 0.0
+            up = base_done + n
+            rem = max(0, total - up)
+            eta = int(rem / sp) if sp > 1024 and rem > 0 else 0
+            _live_write({"stage": "uploading", "msg": "正在上传 %s" % name,
+                         "current_file": name, "target": target_show + "/" + name,
+                         "uploaded": up, "total": total,
+                         "pct": round(up * 100.0 / total, 2) if total else 0,
+                         "current_bytes": n, "current_size": fsize,
+                         "speed_bps": sp, "eta": _fmt_eta(eta), "eta_seconds": eta,
+                         "file_index": idx[0], "file_count": nfiles})
+
+        _live_write({"stage": "uploading", "msg": "正在上传 %s" % name,
+                     "current_file": name, "target": target_show + "/" + name,
+                     "uploaded": base_done, "total": total,
+                     "pct": round(base_done * 100.0 / total, 2) if total else 0,
+                     "current_bytes": 0, "current_size": fsize,
+                     "speed_bps": 0, "eta": "", "eta_seconds": 0,
+                     "file_index": idx[0], "file_count": nfiles})
+        rec = upload_and_verify(api, client, fp, name, pid, on_bytes=cb)
+        done[0] = base_done + fsize
+        return rec
+
+    def _skip_one(fp, name, rec):
+        idx[0] += 1
+        fsize = os.path.getsize(fp)
+        done[0] += fsize
+        _live_write({"stage": "uploading", "msg": "内容未变化，复用远端已核验文件 %s" % name,
+                     "current_file": name, "target": target_show + "/" + name,
+                     "uploaded": done[0], "total": total,
+                     "pct": round(done[0] * 100.0 / total, 2) if total else 0,
+                     "speed_bps": 0, "eta": "", "eta_seconds": 0,
+                     "file_index": idx[0], "file_count": nfiles})
+
     reused = _reuse_unchanged(prev, archive_name, os.path.getsize(archive), api, pid)
     if reused is not None:
         log('归档内容与上次一致且远端核验记录有效，复用 pickcode（%s）' % reused.get('pickcode'))
+        _skip_one(archive, archive_name, reused)
         artifacts.append(reused)
     else:
         # 若因上次内容相同跳过加密等导致文件名带 .enc，按实际文件名匹配
-        artifacts.append(upload_and_verify(api, client, archive, archive_name, pid))
+        artifacts.append(_up_one(archive, archive_name))
 
-    artifacts.append(upload_and_verify(api, client, man, os.path.basename(man), pid))
-    settings = collect_settings(snap)
-    for name, fp in settings:
-        target_name = '%s-%s' % (sha256_file(fp)[:12], name)
+    artifacts.append(_up_one(man, os.path.basename(man)))
+    for (fp, target_name) in plan[2:]:
         rec = _reuse_unchanged(prev, target_name, os.path.getsize(fp), api, pid)
-        artifacts.append(rec if rec is not None else upload_and_verify(api, client, fp, target_name, pid))
+        if rec is not None:
+            _skip_one(fp, target_name, rec)
+            artifacts.append(rec)
+        else:
+            artifacts.append(_up_one(fp, target_name))
 
     newest = 0.0
     for _n, fp in settings:
@@ -375,6 +476,11 @@ def _work():
             'sysrestore_age_days': age_days, 'stale': stale, 'encrypted': encrypted,
             'warnings': warnings, 'seconds': round(time.time() - t0, 1)}
     _save_state(data)
+    _live_write({"stage": "done", "msg": "系统配置备份完成（%d 个产物，失败 %d）" % (len(artifacts), len(bad)),
+                 "current_file": "", "target": target_show, "uploaded": total, "total": total,
+                 "pct": 100 if total else 0, "speed_bps": 0, "eta": "", "eta_seconds": 0,
+                 "file_index": nfiles, "file_count": nfiles, "ok": not bad,
+                 "finished": datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')})
     log('完成：%d 个产物，失败 %d，设置包年龄 %s 天%s，用时 %.1fs' % (
         len(artifacts), len(bad), age_days, '（已过期）' if stale else '', time.time() - t0))
 
@@ -422,6 +528,9 @@ def main():
         except Blocked as e:
             set_blocked(int(os.environ.get('COOLDOWN_MIN', '120')))
             log('115 风控拦截：%s（已进入冷却）' % str(e)[:100])
+            _live_write({'stage': 'error', 'msg': '115 风控拦截：%s' % str(e)[:120],
+                         'current_file': '', 'ok': False,
+                         'finished': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')})
             prev = _load_prev()
             prev.update({'ok': False, 'last_error': '115 风控拦截：%s' % str(e)[:120],
                          'ts': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')})
@@ -434,6 +543,9 @@ def main():
         except Exception as e:
             import traceback
             log('系统备份失败: %s' % str(e)[:200])
+            _live_write({'stage': 'error', 'msg': '系统备份失败：%s' % str(e)[:160],
+                         'current_file': '', 'ok': False,
+                         'finished': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')})
             traceback.print_exc()
             prev = _load_prev()
             prev.update({'ok': False, 'last_error': str(e)[:200],
